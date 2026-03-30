@@ -220,6 +220,10 @@ async function createPrediction(
     const officialMessage =
       officialError instanceof Error ? officialError.message : String(officialError);
 
+    // Wait before community fallback to avoid burst rate limit
+    // Replicate burst limit is 1 req when credit < $5; reset ~9s
+    await sleep(12000);
+
     try {
       return await createCommunityPrediction(token, model, input);
     } catch (communityError) {

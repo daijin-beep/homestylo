@@ -1,53 +1,50 @@
 import { NextResponse } from "next/server";
+import type { EffectGenerationParams, EffectProgressStage } from "@/lib/generation/effectProgress";
 import { createServiceRoleClient } from "@/lib/supabase/admin";
-
-type RouteFStage = "analyzing" | "preparing" | "generating" | "done";
 
 interface EffectImageStatusRow {
   generation_status: string;
   image_url: string | null;
   error_message: string | null;
   version: number;
-  generation_params:
-    | {
-        progress?: {
-          stage?: string;
-          message?: string;
-          currentItem?: string;
-          currentIndex?: number;
-          totalItems?: number;
-          previewUrl?: string | null;
-        };
-        roughPreviewUrl?: string | null;
-        prompt?: string | null;
-        maskUrl?: string | null;
-        model?: string | null;
-        productDescription?: string | null;
-      }
-    | null;
+  generation_params: EffectGenerationParams | null;
 }
 
-function normalizeStage(value: string | undefined | null): RouteFStage | null {
-  if (
-    value === "analyzing" ||
-    value === "preparing" ||
-    value === "generating" ||
-    value === "done"
-  ) {
-    return value;
-  }
-
-  return null;
-}
-
-function mapStatusToStage(status: string): RouteFStage {
-  switch (status) {
-    case "done":
-      return "done";
+function normalizeStage(value: string | undefined | null): EffectProgressStage | null {
+  switch (value) {
+    case "analyzing":
+    case "reconstructing":
+    case "preparing":
+    case "awaiting_client_render":
+    case "rendering":
+    case "compositing":
+    case "refining":
     case "generating":
-      return "generating";
+    case "done":
+      return value;
+    default:
+      return null;
+  }
+}
+
+function mapStatusToStage(status: string): EffectProgressStage {
+  switch (status) {
+    case "reconstructing":
+      return "reconstructing";
     case "preparing":
       return "preparing";
+    case "awaiting_client_render":
+      return "awaiting_client_render";
+    case "rendering":
+      return "rendering";
+    case "compositing":
+      return "compositing";
+    case "refining":
+      return "refining";
+    case "generating":
+      return "generating";
+    case "done":
+      return "done";
     default:
       return "analyzing";
   }
@@ -91,6 +88,8 @@ export async function GET(request: Request) {
         errorMessage: null,
         version: 0,
         params: null,
+        clientRenderRequired: false,
+        pipelineMode: null,
       });
     }
 
@@ -110,6 +109,8 @@ export async function GET(request: Request) {
       errorMessage: record.error_message || null,
       version: record.version,
       params: record.generation_params,
+      clientRenderRequired: record.generation_params?.client_render_required ?? false,
+      pipelineMode: record.generation_params?.pipeline_mode ?? record.generation_params?.pipeline ?? null,
     });
   } catch (error) {
     const message =

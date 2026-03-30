@@ -7,6 +7,7 @@ import type { ExistingFurniture } from "@/lib/types";
 
 export interface EraseResult {
   cleanRoomUrl: string;
+  eraseMaskUrl: string | null;
   processingTimeMs: number;
 }
 
@@ -17,6 +18,14 @@ export interface GenerateFurnitureMaskOptions {
   roomWidthMm: number;
   roomDepthMm?: number | null;
   featherPx?: number;
+  maskMode?: "standard" | "replace";
+}
+
+export interface FurnitureMaskRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
 }
 
 interface OutputCandidate {
@@ -204,6 +213,49 @@ function drawRectMask(
   }
 }
 
+export function estimateFurnitureMaskRect(
+  item: ExistingFurniture,
+  options: Omit<GenerateFurnitureMaskOptions, "existingFurniture">,
+): FurnitureMaskRect {
+  const anchorX = clamp(item.position.x, 0, 1) * options.imageWidth;
+  const anchorY = clamp(item.position.y, 0, 1) * options.imageHeight;
+  const roomDepthMm = resolveRoomDepthMm({
+    ...options,
+    existingFurniture: [item],
+  });
+  const replaceMode = options.maskMode === "replace";
+  const widthMultiplier = replaceMode ? 2.0 : 1.18;
+  const edgePadding = replaceMode ? 0.06 : 0.015;
+  const heightMultiplier = replaceMode ? 3.2 : 1.82;
+  const minWidthRatio = replaceMode ? 0.12 : 0.06;
+  const minHeightRatio = replaceMode ? 0.18 : 0.1;
+  const topBias = replaceMode ? 0.72 : 0.62;
+
+  const rectWidth = clamp(
+    Math.round(
+      (item.estimated_width_mm / options.roomWidthMm) * options.imageWidth * widthMultiplier
+      + options.imageWidth * edgePadding,
+    ),
+    Math.round(options.imageWidth * minWidthRatio),
+    Math.round(options.imageWidth * 0.94),
+  );
+  const footprintHeight = (item.estimated_depth_mm / roomDepthMm) * options.imageHeight * 0.72;
+  const rectHeight = clamp(
+    Math.round(
+      Math.max(footprintHeight * heightMultiplier, options.imageHeight * minHeightRatio, rectWidth * 0.34),
+    ),
+    Math.round(options.imageHeight * 0.1),
+    Math.round(options.imageHeight * 0.65),
+  );
+
+  return {
+    left: anchorX - rectWidth / 2,
+    top: anchorY - rectHeight * topBias,
+    width: rectWidth,
+    height: rectHeight,
+  };
+}
+
 export async function generateFurnitureMask(
   options: GenerateFurnitureMaskOptions,
 ): Promise<Buffer | null> {
@@ -211,34 +263,26 @@ export async function generateFurnitureMask(
     return null;
   }
 
-  const roomDepthMm = resolveRoomDepthMm(options);
   const rawMask = new Uint8Array(options.imageWidth * options.imageHeight);
 
   for (const item of options.existingFurniture) {
-    const anchorX = clamp(item.position.x, 0, 1) * options.imageWidth;
-    const anchorY = clamp(item.position.y, 0, 1) * options.imageHeight;
-    const rectWidth = clamp(
-      Math.round((item.estimated_width_mm / options.roomWidthMm) * options.imageWidth * 1.16),
-      Math.round(options.imageWidth * 0.06),
-      Math.round(options.imageWidth * 0.92),
-    );
-    const footprintHeight = (item.estimated_depth_mm / roomDepthMm) * options.imageHeight * 0.62;
-    const rectHeight = clamp(
-      Math.round(Math.max(footprintHeight * 1.8, options.imageHeight * 0.1)),
-      Math.round(options.imageHeight * 0.08),
-      Math.round(options.imageHeight * 0.42),
-    );
-    const left = anchorX - rectWidth / 2;
-    const top = anchorY - rectHeight * 0.62;
+    const rect = estimateFurnitureMaskRect(item, {
+      imageWidth: options.imageWidth,
+      imageHeight: options.imageHeight,
+      roomWidthMm: options.roomWidthMm,
+      roomDepthMm: options.roomDepthMm,
+      featherPx: options.featherPx,
+      maskMode: options.maskMode,
+    });
 
     drawRectMask(
       rawMask,
       options.imageWidth,
       options.imageHeight,
-      left,
-      top,
-      rectWidth,
-      rectHeight,
+      rect.left,
+      rect.top,
+      rect.width,
+      rect.height,
     );
   }
 
@@ -266,6 +310,7 @@ export async function eraseExistingFurniture(
   if (!existingFurnitureMask) {
     return {
       cleanRoomUrl: roomImageUrl,
+      eraseMaskUrl: null,
       processingTimeMs: Date.now() - startedAt,
     };
   }
@@ -298,6 +343,7 @@ export async function eraseExistingFurniture(
 
       return {
         cleanRoomUrl,
+        eraseMaskUrl: maskUrl,
         processingTimeMs: Date.now() - startedAt,
       };
     } catch (error) {

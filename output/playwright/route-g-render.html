@@ -1,0 +1,163 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Route G Hidden Renderer</title>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "/node_modules/three/build/three.module.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <script type="module">
+      import * as THREE from '/node_modules/three/build/three.module.js';
+      import { GLTFLoader } from '/node_modules/three/examples/jsm/loaders/GLTFLoader.js';
+
+      function canvasToDataUrl(canvas) {
+        return canvas.toDataURL('image/png');
+      }
+
+      function createMaskCanvas(sourceCanvas) {
+        const sourceImageCanvas = document.createElement('canvas');
+        sourceImageCanvas.width = sourceCanvas.width;
+        sourceImageCanvas.height = sourceCanvas.height;
+
+        const maskCanvas = document.createElement('canvas');
+        maskCanvas.width = sourceCanvas.width;
+        maskCanvas.height = sourceCanvas.height;
+
+        const sourceContext = sourceImageCanvas.getContext('2d');
+        const maskContext = maskCanvas.getContext('2d');
+        sourceContext.drawImage(sourceCanvas, 0, 0);
+
+        const sourceImageData = sourceContext.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
+        const maskImageData = maskContext.createImageData(sourceCanvas.width, sourceCanvas.height);
+
+        for (let index = 0; index < sourceImageData.data.length; index += 4) {
+          const alpha = sourceImageData.data[index + 3] ?? 0;
+          const value = alpha > 8 ? 255 : 0;
+          maskImageData.data[index] = value;
+          maskImageData.data[index + 1] = value;
+          maskImageData.data[index + 2] = value;
+          maskImageData.data[index + 3] = 255;
+        }
+
+        maskContext.putImageData(maskImageData, 0, 0);
+        return maskCanvas;
+      }
+
+      window.renderRouteGArtifacts = async function renderRouteGArtifacts(renderSpec) {
+        const canvas = document.createElement('canvas');
+        canvas.width = renderSpec.roomImageWidth;
+        canvas.height = renderSpec.roomImageHeight;
+
+        const renderer = new THREE.WebGLRenderer({
+          alpha: true,
+          antialias: true,
+          canvas,
+          premultipliedAlpha: false,
+          preserveDrawingBuffer: true,
+        });
+        renderer.setSize(renderSpec.roomImageWidth, renderSpec.roomImageHeight, false);
+        renderer.setPixelRatio(1);
+        renderer.setClearColor(0xffffff, 0);
+        renderer.setClearAlpha(0);
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.12;
+
+        const scene = new THREE.Scene();
+        scene.background = null;
+        const camera = new THREE.PerspectiveCamera(
+          renderSpec.camera.fovYDeg,
+          renderSpec.roomImageWidth / renderSpec.roomImageHeight,
+          renderSpec.camera.near,
+          renderSpec.camera.far,
+        );
+        camera.position.set(
+          renderSpec.camera.positionMeters.x,
+          renderSpec.camera.positionMeters.y,
+          renderSpec.camera.positionMeters.z,
+        );
+        camera.lookAt(
+          renderSpec.camera.targetMeters.x,
+          renderSpec.camera.targetMeters.y,
+          renderSpec.camera.targetMeters.z,
+        );
+
+        scene.add(new THREE.AmbientLight(0xffffff, renderSpec.lighting.ambientIntensity));
+        scene.add(new THREE.HemisphereLight(0xffffff, 0xe2d3c1, renderSpec.lighting.hemisphereIntensity));
+
+        const directionalLight = new THREE.DirectionalLight(0xffffff, renderSpec.lighting.directionalIntensity);
+        directionalLight.position.set(
+          renderSpec.lighting.directionalPosition.x,
+          renderSpec.lighting.directionalPosition.y,
+          renderSpec.lighting.directionalPosition.z,
+        );
+        scene.add(directionalLight);
+
+        const loader = new GLTFLoader();
+        const gltf = await loader.loadAsync(renderSpec.model3dUrl);
+        const model = gltf.scene;
+        model.updateMatrixWorld(true);
+        model.traverse((node) => {
+          node.frustumCulled = false;
+        });
+
+        const originalBox = new THREE.Box3().setFromObject(model);
+        const originalSize = originalBox.getSize(new THREE.Vector3());
+        const targetDimensions = renderSpec.item.dimensionsMm;
+        const scaleX = originalSize.x > 0 ? targetDimensions.width / 1000 / originalSize.x : 1;
+        const scaleY = originalSize.y > 0 ? targetDimensions.height / 1000 / originalSize.y : 1;
+        const scaleZ = originalSize.z > 0 ? targetDimensions.depth / 1000 / originalSize.z : 1;
+
+        model.scale.set(scaleX, scaleY, scaleZ);
+        model.position.set(
+          -originalBox.getCenter(new THREE.Vector3()).x * scaleX,
+          -originalBox.min.y * scaleY,
+          -originalBox.getCenter(new THREE.Vector3()).z * scaleZ,
+        );
+
+        const anchorGroup = new THREE.Group();
+        anchorGroup.add(model);
+        anchorGroup.rotation.y = (renderSpec.item.rotationYDeg * Math.PI) / 180;
+        anchorGroup.position.set(
+          renderSpec.item.anchorPositionMm.x / 1000,
+          -renderSpec.item.anchorPositionMm.y / 1000,
+          -renderSpec.item.anchorPositionMm.z / 1000,
+        );
+        scene.add(anchorGroup);
+        anchorGroup.updateMatrixWorld(true);
+
+        renderer.render(scene, camera);
+
+        const sourceImageCanvas = document.createElement('canvas'); sourceImageCanvas.width = canvas.width; sourceImageCanvas.height = canvas.height; const context = sourceImageCanvas.getContext('2d'); context.drawImage(canvas, 0, 0); const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
+        let opaquePixels = 0;
+        for (let index = 3; index < imageData.data.length; index += 4) {
+          if ((imageData.data[index] ?? 0) > 8) {
+            opaquePixels += 1;
+          }
+        }
+
+        const maskCanvas = createMaskCanvas(canvas);
+        const result = {
+          rgbaDataUrl: canvasToDataUrl(canvas),
+          maskDataUrl: canvasToDataUrl(maskCanvas),
+          width: canvas.width,
+          height: canvas.height,
+          opaquePixels,
+        };
+
+        renderer.dispose();
+        window.__renderResult = result;
+        return result;
+      };
+
+      window.__routeGReady = true;
+    </script>
+  </body>
+</html>
+

@@ -1,17 +1,34 @@
 import { after, NextResponse } from "next/server";
 import { checkGenerationEnv } from "@/lib/generation/envCheck";
+import {
+  normalizeEffectPipelineMode,
+  resolveDefaultEffectPipelineMode,
+  selectEffectPipeline,
+} from "@/lib/generation/pipelineMode";
 import { runRouteFPipeline } from "@/lib/generation/routeFPipeline";
+import { runRouteGPipeline } from "@/lib/generation/routeGPipeline";
 import { canGenerate, incrementGeneration } from "@/lib/plan/checkUsage";
 import { requireCurrentAppUser } from "@/lib/plan/userProfile";
 import { createServiceRoleClient } from "@/lib/supabase/admin";
 
 interface GenerateEffectImageBody {
   plan_id?: string;
+  pipeline_mode?: "auto" | "route_f" | "route_g";
 }
 
 interface EffectImageRow {
   id: string;
   version: number;
+}
+
+interface OwnedPlanContext {
+  planId: string;
+  roomId: string;
+  depthMapUrl: string | null;
+  calibrationAccuracy: number | null;
+  cameraCalibration: {
+    estimatedAccuracy?: number;
+  } | null;
 }
 
 function schedulePipeline(task: () => Promise<void>) {
@@ -25,7 +42,7 @@ function schedulePipeline(task: () => Promise<void>) {
   void task();
 }
 
-async function verifyOwnedPlan(
+async function getOwnedPlanContext(
   supabase: ReturnType<typeof createServiceRoleClient>,
   planId: string,
   userId: string,
@@ -37,17 +54,23 @@ async function verifyOwnedPlan(
     .maybeSingle<{ id: string; room_id: string }>();
 
   if (!plan) {
-    return false;
+    return null;
   }
 
   const { data: room } = await supabase
     .from("rooms")
-    .select("id, home_id")
+    .select("id, home_id, depth_map_url, calibration_accuracy, camera_calibration")
     .eq("id", plan.room_id)
-    .maybeSingle<{ id: string; home_id: string }>();
+    .maybeSingle<{
+      id: string;
+      home_id: string;
+      depth_map_url: string | null;
+      calibration_accuracy: number | null;
+      camera_calibration: { estimatedAccuracy?: number } | null;
+    }>();
 
   if (!room) {
-    return false;
+    return null;
   }
 
   const { data: home } = await supabase
@@ -57,7 +80,17 @@ async function verifyOwnedPlan(
     .eq("user_id", userId)
     .maybeSingle<{ id: string }>();
 
-  return Boolean(home);
+  if (!home) {
+    return null;
+  }
+
+  return {
+    planId: plan.id,
+    roomId: plan.room_id,
+    depthMapUrl: room.depth_map_url,
+    calibrationAccuracy: room.calibration_accuracy,
+    cameraCalibration: room.camera_calibration,
+  } satisfies OwnedPlanContext;
 }
 
 async function getNextVersion(
@@ -79,6 +112,8 @@ async function getNextVersion(
 async function createPendingEffectTask(
   supabase: ReturnType<typeof createServiceRoleClient>,
   planId: string,
+  pipelineMode: "route_f" | "route_g",
+  fallbackReason: string | null,
 ) {
   const nextVersion = await getNextVersion(supabase, planId);
 
@@ -91,7 +126,10 @@ async function createPendingEffectTask(
       generation_status: "pending",
       generation_params: {
         started_at: new Date().toISOString(),
-        pipeline: "route_f",
+        pipeline: pipelineMode,
+        pipeline_mode: pipelineMode,
+        fallback_reason: fallbackReason,
+        client_render_required: false,
         progress: {
           stage: "analyzing",
           message: "Analyzing your room space...",
@@ -150,15 +188,31 @@ export async function POST(request: Request) {
       );
     }
 
-    const hasAccess = await verifyOwnedPlan(supabase, planId, authUser.id);
-    if (!hasAccess) {
+    const ownedPlan = await getOwnedPlanContext(supabase, planId, authUser.id);
+    if (!ownedPlan) {
       return NextResponse.json(
         { success: false, error: "Plan not found or access denied." },
         { status: 404 },
       );
     }
 
-    const effectImage = await createPendingEffectTask(supabase, planId);
+    const requestedMode =
+      normalizeEffectPipelineMode(body.pipeline_mode)
+      ?? resolveDefaultEffectPipelineMode();
+    const selection = selectEffectPipeline({
+      requestedMode,
+      defaultMode: resolveDefaultEffectPipelineMode(),
+      depthMapUrl: ownedPlan.depthMapUrl,
+      cameraCalibration: ownedPlan.cameraCalibration ?? null,
+      calibrationAccuracy: ownedPlan.calibrationAccuracy,
+    });
+
+    const effectImage = await createPendingEffectTask(
+      supabase,
+      planId,
+      selection.resolvedMode,
+      selection.fallbackReason,
+    );
 
     try {
       await incrementGeneration(authUser.id);
@@ -167,13 +221,19 @@ export async function POST(request: Request) {
       throw error;
     }
 
-    schedulePipeline(() => runRouteFPipeline(effectImage.id, planId));
+    schedulePipeline(() =>
+      selection.resolvedMode === "route_g"
+        ? runRouteGPipeline(effectImage.id, planId)
+        : runRouteFPipeline(effectImage.id, planId),
+    );
 
     return NextResponse.json(
       {
         success: true,
         effectImageId: effectImage.id,
         version: effectImage.version,
+        pipelineMode: selection.resolvedMode,
+        fallbackReason: selection.fallbackReason,
       },
       { status: 202 },
     );

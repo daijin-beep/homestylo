@@ -257,7 +257,9 @@ export async function runRouteFPipeline(
       throw new Error(`${itemName} is missing a source image.`);
     }
 
-    const preprocessResult = await preprocessProductImage(itemImageUrl, planId);
+    const preprocessResult = await preprocessProductImage(itemImageUrl, planId, {
+      category: item.category,
+    });
     const extractedImageUrl = preprocessResult.extractedImageUrl ?? item.extracted_image_url;
     if (!extractedImageUrl) {
       throw new Error(`${itemName} failed during product preprocessing.`);

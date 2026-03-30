@@ -1,0 +1,52 @@
+{
+  "item": {
+    "category": "sofa",
+    "dimensionsMm": {
+      "depth": 1560,
+      "width": 3302,
+      "height": 848
+    },
+    "rotationYDeg": 180,
+    "anchorPositionMm": {
+      "x": -270.8333333333333,
+      "y": 0,
+      "z": 6500
+    }
+  },
+  "camera": {
+    "far": 100,
+    "near": 0.01,
+    "fovYDeg": 26.3812214244137,
+    "targetMeters": {
+      "x": -0.2708333333333333,
+      "y": 0.424,
+      "z": -6.5
+    },
+    "positionMeters": {
+      "x": 0,
+      "y": 1.3,
+      "z": 0
+    }
+  },
+  "itemId": "3455e288-d770-4d5b-99bb-e034c5334822",
+  "planId": "ead16dd6-708c-405f-a15e-6b2c48efcb47",
+  "version": 1,
+  "itemName": "沙发",
+  "lighting": {
+    "ambientIntensity": 1.7,
+    "directionalPosition": {
+      "x": -1.1,
+      "y": 2.2,
+      "z": 1.35
+    },
+    "hemisphereIntensity": 1.18,
+    "directionalIntensity": 2.45
+  },
+  "model3dUrl": "https://pub-0a19d90075f54744b7827a4f4d8d7eb4.r2.dev/route-g/ead16dd6-708c-405f-a15e-6b2c48efcb47/model-1774796883923.glb",
+  "roomImageUrl": "https://pub-0a19d90075f54744b7827a4f4d8d7eb4.r2.dev/route-e/ead16dd6-708c-405f-a15e-6b2c48efcb47/clean-room-1774796907714.png",
+  "effectImageId": "3a62e9be-9092-4dba-bdd5-ba37a83098ed",
+  "placementMode": "replace",
+  "roomImageWidth": 1440,
+  "replaceTargetId": "existing_1",
+  "roomImageHeight": 810
+}

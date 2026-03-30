@@ -41,6 +41,8 @@ export async function PATCH(
       "fit_message",
       "product_id",
       "purchased_at",
+      "placement_mode",
+      "replace_target_id",
     ];
 
     const updates: Record<string, unknown> = {};
@@ -49,6 +51,20 @@ export async function PATCH(
       if (body[field] !== undefined) {
         updates[field] = body[field];
       }
+    }
+
+    const shouldReset3dCache =
+      body.custom_image_url !== undefined || body.product_id !== undefined;
+
+    if (shouldReset3dCache) {
+      Object.assign(updates, {
+        model_3d_url: null,
+        model_3d_source: null,
+        model_3d_generated_at: null,
+        extracted_image_url: null,
+        candidate_image_urls: null,
+        product_description: null,
+      });
     }
 
     if (body.status === "purchased" && !body.purchased_at) {

@@ -14,6 +14,8 @@ interface CreateFurnishingItemBody {
   price?: number;
   custom_source_url?: string;
   source?: "user_uploaded";
+  placement_mode?: "add" | "replace";
+  replace_target_id?: string | null;
 }
 
 function parseRequiredPositiveNumber(label: string, value: unknown) {
@@ -61,6 +63,9 @@ export async function POST(request: NextRequest) {
     const customImageUrl = body.custom_image_url?.trim();
     const customSourceUrl = body.custom_source_url?.trim() || null;
     const source = body.source ?? "user_uploaded";
+    const placementMode = body.placement_mode === "replace" ? "replace" : "add";
+    const replaceTargetId =
+      placementMode === "replace" ? body.replace_target_id?.trim() || null : null;
 
     if (!planId || !category || !customName || !customImageUrl) {
       return NextResponse.json(
@@ -117,6 +122,8 @@ export async function POST(request: NextRequest) {
         custom_height_mm: customHeightMm,
         price,
         sort_order: nextOrder,
+        placement_mode: placementMode,
+        replace_target_id: replaceTargetId,
       })
       .select()
       .single();

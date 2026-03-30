@@ -25,10 +25,14 @@ export type GenerationStatus =
   | "hotspot"
   | "classifying"
   | "analyzing"
+  | "reconstructing"
   | "preparing"
+  | "awaiting_client_render"
+  | "rendering"
+  | "compositing"
+  | "refining"
   | "generating"
   | "placing"
-  | "refining"
   | "done"
   | "failed";
 export type ProductImportSource = "screenshot" | "hero_sku" | "link" | "recommendation";
@@ -206,6 +210,8 @@ export type FurnishingPlanStatus = "draft" | "browsing" | "partial_purchase" | "
 export type ItemSource = "ai_recommended" | "user_uploaded";
 export type FitStatus = "pending" | "confirmed" | "warning" | "blocked";
 export type ItemStatus = "recommended" | "candidate" | "confirmed" | "purchased" | "abandoned";
+export type PlacementMode = "add" | "replace";
+export type EffectPipelineMode = "auto" | "route_f" | "route_g";
 
 export interface Home {
   id: string;
@@ -319,6 +325,11 @@ export interface FurnishingPlanItem {
   product_description?: Record<string, unknown> | null;
   extracted_image_url?: string | null;
   candidate_image_urls?: string[] | null;
+  model_3d_url?: string | null;
+  model_3d_source?: string | null;
+  model_3d_generated_at?: string | null;
+  placement_mode?: PlacementMode | null;
+  replace_target_id?: string | null;
   created_at: string;
 }
 
@@ -399,4 +410,75 @@ export interface ProjectionResult {
   boundingRect: FurniturePixelPosition;
   wallWidthPercent: number;
   isClipped: boolean;
+}
+
+export interface NormalizedBoundingBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  confidence?: number;
+}
+
+export interface RouteGLightingSetup {
+  ambientIntensity: number;
+  hemisphereIntensity: number;
+  directionalIntensity: number;
+  directionalPosition: {
+    x: number;
+    y: number;
+    z: number;
+  };
+}
+
+export interface RouteGRenderSpec {
+  version: 1;
+  effectImageId: string;
+  planId: string;
+  itemId: string;
+  itemName: string;
+  roomImageUrl: string;
+  roomImageWidth: number;
+  roomImageHeight: number;
+  model3dUrl: string;
+  placementMode: PlacementMode;
+  replaceTargetId: string | null;
+  camera: {
+    fovYDeg: number;
+    near: number;
+    far: number;
+    positionMeters: {
+      x: number;
+      y: number;
+      z: number;
+    };
+    targetMeters: {
+      x: number;
+      y: number;
+      z: number;
+    };
+  };
+  lighting: RouteGLightingSetup;
+  item: {
+    category: string;
+    anchorPositionMm: Vec3mm;
+    rotationYDeg: number;
+    dimensionsMm: {
+      width: number;
+      depth: number;
+      height: number;
+    };
+  };
+}
+
+export interface EffectArtifactUrls {
+  roomBaseUrl?: string | null;
+  cleanRoomUrl?: string | null;
+  eraseMaskUrl?: string | null;
+  furnitureRgbaUrl?: string | null;
+  furnitureMaskUrl?: string | null;
+  furnitureDepthUrl?: string | null;
+  compositeUrl?: string | null;
+  refinementMaskUrl?: string | null;
+  refinedUrl?: string | null;
 }

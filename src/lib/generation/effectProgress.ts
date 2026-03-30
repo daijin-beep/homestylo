@@ -1,28 +1,16 @@
 import "server-only";
 
 import { createServiceRoleClient } from "@/lib/supabase/admin";
+import {
+  mergeEffectGenerationParams,
+  type EffectGenerationParams,
+} from "@/lib/generation/effectProgressState";
 
-export type RouteFProgressStage = "analyzing" | "preparing" | "generating" | "done";
-
-export interface EffectGenerationParams {
-  started_at?: string;
-  pipeline?: string;
-  maskUrl?: string | null;
-  prompt?: string | null;
-  productDescription?: string | null;
-  model?: string | null;
-  roughPreviewUrl?: string | null;
-  failed_at?: string;
-  processingTimeMs?: number;
-  progress?: {
-    stage: RouteFProgressStage;
-    message?: string;
-    currentItem?: string;
-    currentIndex?: number;
-    totalItems?: number;
-    previewUrl?: string | null;
-  };
-}
+export {
+  mergeEffectGenerationParams,
+  type EffectGenerationParams,
+  type EffectProgressStage,
+} from "@/lib/generation/effectProgressState";
 
 export async function updateEffectProgress(
   effectImageId: string,
@@ -41,14 +29,10 @@ export async function updateEffectProgress(
     .eq("id", effectImageId)
     .maybeSingle<{ generation_params: EffectGenerationParams | null }>();
 
-  const nextParams: EffectGenerationParams = {
-    ...(record?.generation_params ?? {}),
-    ...(payload.extraParams ?? {}),
-  };
-
-  if (payload.progress) {
-    nextParams.progress = payload.progress;
-  }
+  const nextParams = mergeEffectGenerationParams(record?.generation_params, {
+    progress: payload.progress,
+    extraParams: payload.extraParams,
+  });
 
   const { error } = await supabase
     .from("effect_images")

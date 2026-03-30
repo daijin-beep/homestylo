@@ -38,7 +38,13 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useFurnishingStore } from "@/lib/store/furnishingStore";
-import type { FurnishingPlan, FurnishingPlanItem } from "@/lib/types";
+import type {
+  ExistingFurniture,
+  FurnishingPlan,
+  FurnishingPlanItem,
+  PlacementMode,
+  SpatialAnalysis,
+} from "@/lib/types";
 
 type ProductSummary = {
   name: string;
@@ -63,42 +69,13 @@ type RoomSummary = {
   room_type: string;
   original_photo_url: string | null;
   current_photo_url: string | null;
+  spatial_analysis: SpatialAnalysis | null;
 };
 
 type PlanResponse = FurnishingPlan & {
   rooms: RoomSummary | RoomSummary[] | null;
   furnishing_plan_items: PlanItemEntry[];
 };
-
-const copy = {
-  zh: {
-    title: "软装清单",
-    budget: "总预算",
-    itemList: "商品清单",
-    addItem: "添加商品",
-    generate: "生成效果图",
-    share: "分享清单",
-    purchased: "已购买",
-    recommended: "推荐",
-    abandoned: "已放弃",
-    lock: "锁定",
-    unlock: "解锁",
-    markPurchased: "标记已购买",
-    aiRecommended: "AI 推荐",
-    userPicked: "你选的",
-    fitConfirmed: "尺寸已确认",
-    fitWarning: "尺寸有提醒",
-    fitBlocked: "尺寸不建议",
-    fitPending: "待校验",
-    roomPhoto: "房间照片",
-    noItems: "还没有商品",
-    noItemsDescription: "先往这个 Plan 里放几件商品，预算和状态管理就会开始工作。",
-    draft: "进行中",
-  },
-  en: {
-    title: "Furnishing Cart",
-  },
-} as const;
 
 const CATEGORY_OPTIONS = [
   { value: "sofa", label: "沙发" },
@@ -116,30 +93,17 @@ const CATEGORY_OPTIONS = [
   { value: "plant", label: "绿植" },
 ] as const;
 
-const uiText = {
-  title: "软装清单",
-  budget: "总预算",
-  itemList: "商品清单",
-  addItem: "添加商品",
-  generate: "生成效果图",
-  share: "分享清单",
+const CATEGORY_LABELS: Record<string, string> = Object.fromEntries(
+  CATEGORY_OPTIONS.map((option) => [option.value, option.label]),
+);
+
+const STATUS_LABELS: Record<string, string> = {
+  recommended: "推荐",
+  candidate: "候选",
+  confirmed: "已确认",
   purchased: "已购买",
-  recommended: "推荐中",
   abandoned: "已放弃",
-  lock: "锁定",
-  unlock: "解锁",
-  markPurchased: "标记已购买",
-  aiRecommended: "AI 推荐",
-  userPicked: "手动添加",
-  fitConfirmed: "尺寸已确认",
-  fitWarning: "尺寸有提醒",
-  fitBlocked: "尺寸不建议",
-  fitPending: "待校验",
-  roomPhoto: "房间照片",
-  noItems: "还没有商品",
-  noItemsDescription: "先手动添加第一件商品，后面就能开始跑预算、分享和效果图流程。",
-  draft: "进行中",
-} as const;
+};
 
 interface FurnishingPlanPageClientProps {
   planId: string;
@@ -148,7 +112,6 @@ interface FurnishingPlanPageClientProps {
 export default function FurnishingPlanPageClient({
   planId,
 }: FurnishingPlanPageClientProps) {
-  const t = uiText;
   const router = useRouter();
   const [roomInfo, setRoomInfo] = useState<RoomSummary | null>(null);
   const [itemEntries, setItemEntries] = useState<PlanItemEntry[]>([]);
@@ -165,6 +128,8 @@ export default function FurnishingPlanPageClient({
     depthMm: "",
     heightMm: "",
     price: "",
+    placementMode: "add" as PlacementMode,
+    replaceTargetId: "",
   });
   const currentPlan = useFurnishingStore((state) => state.currentPlan);
   const setPlan = useFurnishingStore((state) => state.setPlan);
@@ -174,6 +139,7 @@ export default function FurnishingPlanPageClient({
   const updateBudget = useFurnishingStore((state) => state.updateBudget);
 
   const resolvedPlanId = planId;
+  const existingFurnitureOptions = roomInfo?.spatial_analysis?.existing_furniture ?? [];
 
   useEffect(() => {
     if (!resolvedPlanId) {
@@ -189,7 +155,11 @@ export default function FurnishingPlanPageClient({
         const response = await fetch(`/api/furnishing/plan/${resolvedPlanId}`, {
           cache: "no-store",
         });
-        const payload = (await response.json()) as { success: boolean; data?: PlanResponse; error?: string };
+        const payload = (await response.json()) as {
+          success: boolean;
+          data?: PlanResponse;
+          error?: string;
+        };
 
         if (!response.ok || !payload.success || !payload.data) {
           throw new Error(payload.error || "加载软装清单失败");
@@ -234,7 +204,8 @@ export default function FurnishingPlanPageClient({
   const spentAmount =
     currentPlan?.current_total ?? itemEntries.reduce((sum, item) => sum + (item.price ?? 0), 0);
   const remainingBudget = totalBudget - spentAmount;
-  const progressRatio = totalBudget > 0 ? Math.min(Math.max(spentAmount / totalBudget, 0), 1.25) : 0;
+  const progressRatio =
+    totalBudget > 0 ? Math.min(Math.max(spentAmount / totalBudget, 0), 1.25) : 0;
 
   const progressColor = useMemo(() => {
     if (totalBudget <= 0) {
@@ -260,7 +231,11 @@ export default function FurnishingPlanPageClient({
     const response = await fetch(`/api/furnishing/plan/${resolvedPlanId}`, {
       cache: "no-store",
     });
-    const payload = (await response.json()) as { success: boolean; data?: PlanResponse; error?: string };
+    const payload = (await response.json()) as {
+      success: boolean;
+      data?: PlanResponse;
+      error?: string;
+    };
 
     if (!response.ok || !payload.success || !payload.data) {
       throw new Error(payload.error || "刷新软装清单失败");
@@ -292,17 +267,13 @@ export default function FurnishingPlanPageClient({
         body: JSON.stringify({ plan_id: resolvedPlanId, new_budget: nextBudget }),
       });
 
-      const payload = (await response.json()) as {
-        success: boolean;
-        data?: { remaining: number; locked_total: number };
-        error?: string;
-      };
+      const payload = (await response.json()) as { success: boolean; error?: string };
 
       updateBudget(nextBudget);
       await reloadPlan();
 
       if (!response.ok || !payload.success) {
-        toast.warning(payload.error || "预算已更新，但锁定商品已经超出预算");
+        toast.warning(payload.error || "预算已更新，但有已锁定商品超出预算");
       } else {
         toast.success("预算已更新");
       }
@@ -390,7 +361,12 @@ export default function FurnishingPlanPageClient({
     }
 
     if (price != null && (!Number.isFinite(price) || price <= 0)) {
-      toast.error("价格填写时必须是大于 0 的数字");
+      toast.error("价格必须是大于 0 的数字");
+      return;
+    }
+
+    if (formState.placementMode === "replace" && !formState.replaceTargetId) {
+      toast.error("请选择要替换的现有家具");
       return;
     }
 
@@ -411,6 +387,11 @@ export default function FurnishingPlanPageClient({
           custom_depth_mm: depthMm,
           custom_height_mm: heightMm,
           price,
+          placement_mode: formState.placementMode,
+          replace_target_id:
+            formState.placementMode === "replace"
+              ? formState.replaceTargetId
+              : null,
         }),
       });
 
@@ -431,6 +412,8 @@ export default function FurnishingPlanPageClient({
         depthMm: "",
         heightMm: "",
         price: "",
+        placementMode: "add",
+        replaceTargetId: "",
       });
       toast.success("商品已添加到软装清单");
     } catch (error) {
@@ -457,11 +440,11 @@ export default function FurnishingPlanPageClient({
     }
 
     if (itemEntries.length === 0) {
-      toast.info("先添加至少一件商品，再生成效果图");
+      toast.info("请先添加至少一件商品再生成效果图");
       return;
     }
 
-    router.push(`/generate/${resolvedPlanId}`);
+    router.push(`/generate/${resolvedPlanId}?pipeline_mode=auto`);
   }
 
   const roomPhoto = roomInfo?.current_photo_url || roomInfo?.original_photo_url;
@@ -469,11 +452,7 @@ export default function FurnishingPlanPageClient({
     .filter((item) => item.status !== "abandoned")
     .map((item) => ({
       id: item.id,
-      name:
-        item.custom_name ||
-        item.products?.name ||
-        ROOM_CATEGORY_LABELS[item.category] ||
-        item.category,
+      name: item.custom_name || item.products?.name || CATEGORY_LABELS[item.category] || item.category,
       category: item.category,
       status: item.status,
       price: item.price,
@@ -487,13 +466,13 @@ export default function FurnishingPlanPageClient({
         <BackLinkButton href={roomInfo?.home_id ? `/home/${roomInfo.home_id}` : "/dashboard"} />
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
           <span>我的家</span>
-          <span>·</span>
+          <span>/</span>
           <span>{roomInfo?.name || "Room"}</span>
-          <span>·</span>
-          <span>{currentPlan?.name || t.title}</span>
+          <span>/</span>
+          <span>{currentPlan?.name || "软装清单"}</span>
         </div>
         <div className="rounded-full bg-primary/10 px-4 py-2 text-sm font-medium text-primary">
-          {currentPlan?.status || t.draft}
+          {currentPlan?.status || "draft"}
         </div>
       </div>
 
@@ -501,13 +480,7 @@ export default function FurnishingPlanPageClient({
         <Card className="overflow-hidden border-border bg-card">
           <div className="relative aspect-[16/9] bg-muted/30">
             {roomPhoto ? (
-              <Image
-                src={roomPhoto}
-                alt={t.roomPhoto}
-                fill
-                className="object-cover"
-                unoptimized
-              />
+              <Image src={roomPhoto} alt="Room photo" fill className="object-cover" unoptimized />
             ) : (
               <div className="flex h-full items-center justify-center text-muted-foreground">
                 <ImageIcon className="h-10 w-10" />
@@ -518,14 +491,14 @@ export default function FurnishingPlanPageClient({
 
         <Card className="border-border bg-card">
           <CardHeader className="space-y-2">
-            <CardTitle className="text-2xl font-serif">{currentPlan?.name || t.title}</CardTitle>
+            <CardTitle className="text-2xl font-serif">{currentPlan?.name || "软装清单"}</CardTitle>
             <CardDescription>
-              {roomInfo?.name || "未关联 Room"} · {roomInfo?.room_type ? roomInfo.room_type.replaceAll("_", " ") : "待补充类型"}
+              {(roomInfo?.room_type || "other").replaceAll("_", " ")} / {roomInfo?.name || "未关联房间"}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="space-y-1">
-              <p className="text-sm text-muted-foreground">{t.budget}</p>
+              <p className="text-sm text-muted-foreground">总预算</p>
               <p className="text-3xl font-semibold text-foreground">{formatCurrency(totalBudget)}</p>
             </div>
 
@@ -537,7 +510,7 @@ export default function FurnishingPlanPageClient({
                 />
               </div>
               <p className="text-sm text-muted-foreground">
-                已购 {purchasedCount}/{totalCount} 件 | 已花费 {formatCurrency(spentAmount)} | 剩余{" "}
+                已购 {purchasedCount}/{totalCount} 件 / 已花费 {formatCurrency(spentAmount)} / 剩余{" "}
                 <span className={remainingBudget < 0 ? "text-destructive" : "text-foreground"}>
                   {formatCurrency(remainingBudget)}
                 </span>
@@ -563,12 +536,14 @@ export default function FurnishingPlanPageClient({
       <section className="space-y-4">
         <div className="flex items-center justify-between gap-3">
           <div>
-            <h2 className="text-2xl font-serif text-foreground">{t.itemList}</h2>
-            <p className="text-sm text-muted-foreground">管理锁定状态、购买状态和预算变化。</p>
+            <h2 className="text-2xl font-serif text-foreground">商品清单</h2>
+            <p className="text-sm text-muted-foreground">
+              管理锁定状态、购买状态，以及 Route G 的摆放/替换方式。
+            </p>
           </div>
           <Button onClick={() => setDialogOpen(true)}>
             <PackagePlus className="h-4 w-4" />
-            {t.addItem}
+            添加商品
           </Button>
         </div>
 
@@ -583,10 +558,7 @@ export default function FurnishingPlanPageClient({
             {itemEntries.map((item) => {
               const itemImage = item.custom_image_url || item.products?.image_url || null;
               const itemName =
-                item.custom_name ||
-                item.products?.name ||
-                ROOM_CATEGORY_LABELS[item.category] ||
-                item.category;
+                item.custom_name || item.products?.name || CATEGORY_LABELS[item.category] || item.category;
               const isPurchased = item.status === "purchased";
               const isAbandoned = item.status === "abandoned";
               const fitMeta = getFitMeta(item.fit_status);
@@ -625,7 +597,7 @@ export default function FurnishingPlanPageClient({
                           <div className="space-y-2">
                             <div className="flex flex-wrap gap-2">
                               <span className="rounded-full bg-secondary px-2.5 py-1 text-xs font-medium text-secondary-foreground">
-                                {ROOM_CATEGORY_LABELS[item.category] || item.category}
+                                {CATEGORY_LABELS[item.category] || item.category}
                               </span>
                               <span
                                 className={`rounded-full px-2.5 py-1 text-xs font-medium ${
@@ -634,10 +606,13 @@ export default function FurnishingPlanPageClient({
                                     : "bg-primary/10 text-primary"
                                 }`}
                               >
-                                {item.source === "ai_recommended" ? t.aiRecommended : t.userPicked}
+                                {item.source === "ai_recommended" ? "AI 推荐" : "手动添加"}
                               </span>
                               <span className="rounded-full bg-background px-2.5 py-1 text-xs font-medium text-foreground">
                                 {STATUS_LABELS[item.status] || item.status}
+                              </span>
+                              <span className="rounded-full bg-background px-2.5 py-1 text-xs font-medium text-foreground">
+                                {item.placement_mode === "replace" ? "替换现有家具" : "放到空位"}
                               </span>
                             </div>
                             <h3
@@ -666,12 +641,12 @@ export default function FurnishingPlanPageClient({
                               {item.locked ? (
                                 <>
                                   <Unlock className="h-4 w-4" />
-                                  {t.unlock}
+                                  解锁
                                 </>
                               ) : (
                                 <>
                                   <Lock className="h-4 w-4" />
-                                  {t.lock}
+                                  锁定
                                 </>
                               )}
                             </Button>
@@ -681,7 +656,7 @@ export default function FurnishingPlanPageClient({
                               onClick={() => void handleMarkPurchased(item)}
                             >
                               <ShoppingBag className="h-4 w-4" />
-                              {isPurchased ? t.purchased : t.markPurchased}
+                              {isPurchased ? "已购买" : "标记购买"}
                             </Button>
                           </div>
                         </div>
@@ -692,6 +667,13 @@ export default function FurnishingPlanPageClient({
                             {fitMeta.label}
                           </span>
                           <span>{formatItemDimensions(item)}</span>
+                          {item.replace_target_id ? (
+                            <span>
+                              目标:{" "}
+                              {existingFurnitureOptions.find((entry) => entry.id === item.replace_target_id)?.category
+                                || item.replace_target_id}
+                            </span>
+                          ) : null}
                         </div>
                       </div>
                     </div>
@@ -703,17 +685,17 @@ export default function FurnishingPlanPageClient({
         ) : (
           <Card className="border-border bg-card">
             <CardHeader>
-              <CardTitle className="text-xl font-serif">{t.noItems}</CardTitle>
-              <CardDescription>{t.noItemsDescription}</CardDescription>
+              <CardTitle className="text-xl font-serif">还没有商品</CardTitle>
+              <CardDescription>先添加第一件商品，再开始生成效果图和管理预算。</CardDescription>
             </CardHeader>
             <CardContent className="space-y-6">
               <div className="flex h-48 flex-col items-center justify-center gap-4 rounded-2xl border border-dashed border-border bg-muted/40 px-6 text-center text-muted-foreground">
                 <PackagePlus className="h-10 w-10" />
-                <p>先添加第一件商品，后面就能继续生成效果图、调整预算和分享清单。</p>
+                <p>添加商品后，这里会显示价格、尺寸、替换目标和生成状态。</p>
               </div>
               <Button className="h-12 w-full sm:w-auto" onClick={() => setDialogOpen(true)}>
                 <PackagePlus className="h-4 w-4" />
-                {t.addItem}
+                添加商品
               </Button>
             </CardContent>
           </Card>
@@ -724,7 +706,7 @@ export default function FurnishingPlanPageClient({
         <ShareCard
           plan={{
             id: currentPlan.id,
-            name: currentPlan.name || t.title,
+            name: currentPlan.name || "软装清单",
             total_budget: currentPlan.total_budget,
             current_total: currentPlan.current_total,
           }}
@@ -734,23 +716,15 @@ export default function FurnishingPlanPageClient({
       ) : null}
 
       <div className="sticky bottom-4 z-10 flex flex-col gap-3 rounded-3xl border border-border bg-background/95 p-4 shadow-lg backdrop-blur md:flex-row">
-        <Button
-          variant="outline"
-          className="h-12 flex-1"
-          onClick={() => setDialogOpen(true)}
-        >
-          {t.addItem}
+        <Button variant="outline" className="h-12 flex-1" onClick={() => setDialogOpen(true)}>
+          添加商品
         </Button>
-        <Button
-          variant="outline"
-          className="h-12 flex-1"
-          onClick={handleGeneratePreview}
-        >
+        <Button variant="outline" className="h-12 flex-1" onClick={handleGeneratePreview}>
           <Sparkles className="h-4 w-4" />
-          {t.generate}
+          生成效果图
         </Button>
         <Button className="h-12 flex-1" onClick={handleScrollToShare}>
-          {t.share}
+          分享清单
         </Button>
       </div>
 
@@ -759,7 +733,7 @@ export default function FurnishingPlanPageClient({
           <DialogHeader>
             <DialogTitle>快速手动添加商品</DialogTitle>
             <DialogDescription>
-              先填写名称、品类、图片 URL 和尺寸，价格与来源链接可选。
+              填写名称、品类、图片 URL 和尺寸，并选择是放到空位还是替换房间里的现有家具。
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-4 md:grid-cols-2">
@@ -805,7 +779,7 @@ export default function FurnishingPlanPageClient({
                 onChange={(event) =>
                   setFormState((current) => ({ ...current, price: event.target.value }))
                 }
-                placeholder="例如：5999（选填）"
+                placeholder="例如：3999"
               />
             </div>
 
@@ -817,7 +791,7 @@ export default function FurnishingPlanPageClient({
                 onChange={(event) =>
                   setFormState((current) => ({ ...current, imageUrl: event.target.value }))
                 }
-                placeholder="粘贴可直接访问的商品主图链接"
+                placeholder="可直接访问的商品主图链接"
               />
             </div>
 
@@ -829,8 +803,64 @@ export default function FurnishingPlanPageClient({
                 onChange={(event) =>
                   setFormState((current) => ({ ...current, sourceUrl: event.target.value }))
                 }
-                placeholder="例如：商品详情页链接"
+                placeholder="商品详情页链接"
               />
+            </div>
+
+            <div className="space-y-2">
+              <Label>摆放方式</Label>
+              <Select
+                value={formState.placementMode}
+                onValueChange={(value) =>
+                  setFormState((current) => ({
+                    ...current,
+                    placementMode: value as PlacementMode,
+                    replaceTargetId: value === "replace" ? current.replaceTargetId : "",
+                  }))
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="选择摆放方式" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="add">放到空位</SelectItem>
+                  <SelectItem value="replace">替换现有家具</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-2">
+              <Label>替换目标</Label>
+              <Select
+                value={formState.replaceTargetId || "__none__"}
+                disabled={
+                  formState.placementMode !== "replace" || existingFurnitureOptions.length === 0
+                }
+                onValueChange={(value) =>
+                  setFormState((current) => ({
+                    ...current,
+                    replaceTargetId: value === "__none__" ? "" : value,
+                  }))
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue
+                    placeholder={
+                      existingFurnitureOptions.length > 0
+                        ? "选择要替换的家具"
+                        : "房间分析里暂无可替换家具"
+                    }
+                  />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__none__">不替换</SelectItem>
+                  {existingFurnitureOptions.map((existingItem) => (
+                    <SelectItem key={existingItem.id} value={existingItem.id}>
+                      {formatExistingFurnitureLabel(existingItem)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
 
             <div className="space-y-2">
@@ -868,7 +898,7 @@ export default function FurnishingPlanPageClient({
                 onChange={(event) =>
                   setFormState((current) => ({ ...current, heightMm: event.target.value }))
                 }
-                placeholder="例如：780"
+                placeholder="例如：820"
               />
             </div>
           </div>
@@ -926,6 +956,17 @@ function syncPlanState(
       status: item.status,
       purchased_at: item.purchased_at,
       sort_order: item.sort_order,
+      position_3d: item.position_3d,
+      position_pixel: item.position_pixel,
+      rotation_y: item.rotation_y,
+      product_description: item.product_description,
+      extracted_image_url: item.extracted_image_url,
+      candidate_image_urls: item.candidate_image_urls,
+      model_3d_url: item.model_3d_url,
+      model_3d_source: item.model_3d_source,
+      model_3d_generated_at: item.model_3d_generated_at,
+      placement_mode: item.placement_mode,
+      replace_target_id: item.replace_target_id,
       created_at: item.created_at,
     })),
   );
@@ -964,67 +1005,35 @@ function formatItemDimensions(item: PlanItemEntry) {
     return "尺寸待补充";
   }
 
-  return `${width} × ${depth} × ${height} mm`;
+  return `${width} x ${depth} x ${height} mm`;
+}
+
+function formatExistingFurnitureLabel(item: ExistingFurniture) {
+  const category = CATEGORY_LABELS[item.category] || item.category;
+  return `${category} / 约 ${item.estimated_width_mm}mm`;
 }
 
 function getFitMeta(status: FurnishingPlanItem["fit_status"]) {
   switch (status) {
     case "confirmed":
       return {
-        label: uiText.fitConfirmed,
+        label: "尺寸已确认",
         icon: <CircleCheckBig className="h-4 w-4 text-emerald-600" />,
       };
     case "warning":
       return {
-        label: uiText.fitWarning,
+        label: "尺寸有提醒",
         icon: <CircleAlert className="h-4 w-4 text-amber-500" />,
       };
     case "blocked":
       return {
-        label: uiText.fitBlocked,
+        label: "尺寸不建议",
         icon: <CircleAlert className="h-4 w-4 text-destructive" />,
       };
     default:
       return {
-        label: uiText.fitPending,
+        label: "待校验",
         icon: <CircleAlert className="h-4 w-4 text-muted-foreground" />,
       };
   }
 }
-
-const ROOM_CATEGORY_LABELS: Record<string, string> = {
-  sofa: "沙发",
-  coffee_table: "茶几",
-  tv_cabinet: "电视柜",
-  bed: "床",
-  dining_table: "餐桌",
-  wardrobe: "衣柜",
-  curtain: "窗帘",
-  rug: "地毯",
-  floor_lamp: "落地灯",
-  painting: "装饰画",
-  pillow: "抱枕",
-  side_table: "边几",
-  plant: "绿植",
-};
-
-const STATUS_LABELS: Record<string, string> = {
-  recommended: copy.zh.recommended,
-  purchased: copy.zh.purchased,
-  abandoned: copy.zh.abandoned,
-};
-
-const DISPLAY_CATEGORY_LABELS: Record<string, string> = Object.fromEntries(
-  CATEGORY_OPTIONS.map((option) => [option.value, option.label]),
-);
-
-const DISPLAY_STATUS_LABELS: Record<string, string> = {
-  recommended: uiText.recommended,
-  candidate: "候选",
-  confirmed: "已确认",
-  purchased: uiText.purchased,
-  abandoned: uiText.abandoned,
-};
-
-Object.assign(ROOM_CATEGORY_LABELS, DISPLAY_CATEGORY_LABELS);
-Object.assign(STATUS_LABELS, DISPLAY_STATUS_LABELS);

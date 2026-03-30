@@ -1,10 +1,12 @@
 import "server-only";
 
+import { createHash } from "node:crypto";
 import sharp from "sharp";
 import { analyzeImage } from "@/lib/api/claude";
 import { runPredictionWithRetry } from "@/lib/api/replicate";
 import { downloadModelOutput } from "@/lib/api/replicateUtils";
 import { uploadToR2 } from "@/lib/api/r2";
+import type { NormalizedBoundingBox } from "@/lib/types";
 
 type ProductImageClassification = "white_bg" | "scene" | "multi_angle" | "other";
 type ProductPosition = "left" | "center" | "right" | null;
@@ -23,9 +25,20 @@ interface ClassificationResponse {
   front_view_region: FrontViewRegion | null;
 }
 
+interface PrimarySubjectDetectionResponse {
+  bbox: NormalizedBoundingBox | null;
+  confidence: number;
+  reason: string;
+}
+
 interface ModelConfig {
   model: string;
   buildInput: (imageUrl: string, prompt?: string) => Record<string, unknown>;
+}
+
+export interface PreprocessProductImageOptions {
+  category?: string | null;
+  existingExtractedImageUrl?: string | null;
 }
 
 export interface PreprocessResult {
@@ -34,6 +47,11 @@ export interface PreprocessResult {
   classification: ProductImageClassification;
   needsManualCrop: boolean;
   processingTimeMs: number;
+  fallbackReason: string | null;
+  mainSubjectBbox: NormalizedBoundingBox | null;
+  extractedImageHash: string | null;
+  cropApplied: boolean;
+  invalidatesModel3dCache: boolean;
 }
 
 const CLASSIFICATION_SYSTEM_PROMPT =
@@ -56,6 +74,9 @@ Respond in JSON: {
   "front_view_region": { "x": 0, "y": 0, "w": 1, "h": 1 } | null
 }
 `.trim();
+
+const MAIN_SUBJECT_SYSTEM_PROMPT =
+  "You identify the primary furniture subject in a product cutout image. Return only valid JSON.";
 
 const BACKGROUND_REMOVAL_MODELS: ModelConfig[] = [
   {
@@ -85,6 +106,10 @@ function clamp(value: number, min: number, max: number) {
   return Math.min(Math.max(value, min), max);
 }
 
+function computeBufferHash(buffer: Buffer) {
+  return createHash("sha256").update(buffer).digest("hex");
+}
+
 function extractJson(raw: string) {
   const fenced = raw.match(/```json\s*([\s\S]*?)\s*```/i);
   if (fenced?.[1]) {
@@ -100,30 +125,51 @@ function extractJson(raw: string) {
   return raw.trim();
 }
 
+function normalizeBbox(raw: Partial<NormalizedBoundingBox> | null | undefined) {
+  if (
+    !raw
+    || typeof raw.x !== "number"
+    || typeof raw.y !== "number"
+    || typeof raw.w !== "number"
+    || typeof raw.h !== "number"
+  ) {
+    return null;
+  }
+
+  return {
+    x: clamp(raw.x, 0, 1),
+    y: clamp(raw.y, 0, 1),
+    w: clamp(raw.w, 0.08, 1),
+    h: clamp(raw.h, 0.08, 1),
+    confidence:
+      typeof raw.confidence === "number" ? clamp(raw.confidence, 0, 1) : undefined,
+  } satisfies NormalizedBoundingBox;
+}
+
 function parseClassification(raw: string): ClassificationResponse {
   try {
     const parsed = JSON.parse(extractJson(raw)) as Partial<ClassificationResponse>;
     const type: ProductImageClassification =
-      parsed.type === "white_bg" ||
-      parsed.type === "scene" ||
-      parsed.type === "multi_angle" ||
-      parsed.type === "other"
+      parsed.type === "white_bg"
+      || parsed.type === "scene"
+      || parsed.type === "multi_angle"
+      || parsed.type === "other"
         ? parsed.type
         : "other";
 
     const position: ProductPosition =
-      parsed.product_position === "left" ||
-      parsed.product_position === "center" ||
-      parsed.product_position === "right"
+      parsed.product_position === "left"
+      || parsed.product_position === "center"
+      || parsed.product_position === "right"
         ? parsed.product_position
         : null;
 
     const region =
-      parsed.front_view_region &&
-      typeof parsed.front_view_region.x === "number" &&
-      typeof parsed.front_view_region.y === "number" &&
-      typeof parsed.front_view_region.w === "number" &&
-      typeof parsed.front_view_region.h === "number"
+      parsed.front_view_region
+      && typeof parsed.front_view_region.x === "number"
+      && typeof parsed.front_view_region.y === "number"
+      && typeof parsed.front_view_region.w === "number"
+      && typeof parsed.front_view_region.h === "number"
         ? {
             x: clamp(parsed.front_view_region.x, 0, 1),
             y: clamp(parsed.front_view_region.y, 0, 1),
@@ -148,6 +194,35 @@ function parseClassification(raw: string): ClassificationResponse {
   }
 }
 
+export function parsePrimarySubjectDetection(raw: string): PrimarySubjectDetectionResponse {
+  try {
+    const parsed = JSON.parse(extractJson(raw)) as Record<string, unknown>;
+    const rawBbox =
+      normalizeBbox((parsed.bbox as Partial<NormalizedBoundingBox> | undefined) ?? null)
+      ?? normalizeBbox(
+        (parsed.main_subject_bbox as Partial<NormalizedBoundingBox> | undefined) ?? null,
+      );
+    const confidence =
+      typeof parsed.confidence === "number" ? clamp(parsed.confidence, 0, 1) : 0;
+
+    return {
+      bbox: rawBbox
+        ? {
+            ...rawBbox,
+            confidence,
+          }
+        : null,
+      confidence,
+      reason: typeof parsed.reason === "string" ? parsed.reason.trim() : "",
+    };
+  } catch {
+    return {
+      bbox: null,
+      confidence: 0,
+      reason: "",
+    };
+  }
+}
 
 async function downloadBufferFromUrl(imageUrl: string) {
   const headers = { ...DEFAULT_IMAGE_HEADERS } as Record<string, string>;
@@ -209,6 +284,82 @@ async function cropFrontView(buffer: Uint8Array, region: FrontViewRegion | null)
   return new Uint8Array(cropped);
 }
 
+export async function cropBufferToNormalizedBbox(
+  buffer: Uint8Array | Buffer,
+  bbox: NormalizedBoundingBox,
+) {
+  const metadata = await sharp(buffer).metadata();
+  const width = metadata.width ?? 0;
+  const height = metadata.height ?? 0;
+
+  if (!width || !height) {
+    return Buffer.from(buffer);
+  }
+
+  const padding = 0.04;
+  const expandedX = clamp(bbox.x - padding, 0, 1);
+  const expandedY = clamp(bbox.y - padding, 0, 1);
+  const expandedW = clamp(bbox.w + padding * 2, 0.08, 1 - expandedX);
+  const expandedH = clamp(bbox.h + padding * 2, 0.08, 1 - expandedY);
+  const left = clamp(Math.floor(expandedX * width), 0, Math.max(width - 1, 0));
+  const top = clamp(Math.floor(expandedY * height), 0, Math.max(height - 1, 0));
+  const right = clamp(Math.ceil((expandedX + expandedW) * width), left + 1, width);
+  const bottom = clamp(Math.ceil((expandedY + expandedH) * height), top + 1, height);
+  const cropWidth = Math.max(right - left, 1);
+  const cropHeight = Math.max(bottom - top, 1);
+  const cropped = Buffer.from(
+    await sharp(buffer)
+      .extract({
+        left,
+        top,
+        width: cropWidth,
+        height: cropHeight,
+      })
+      .ensureAlpha()
+      .png()
+      .toBuffer(),
+  );
+  const { data, info } = await sharp(cropped)
+    .ensureAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  let minX = info.width;
+  let minY = info.height;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < info.height; y += 1) {
+    for (let x = 0; x < info.width; x += 1) {
+      const alpha = data[(y * info.width + x) * 4 + 3] ?? 0;
+      if (alpha <= 8) {
+        continue;
+      }
+
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x);
+      maxY = Math.max(maxY, y);
+    }
+  }
+
+  if (maxX < minX || maxY < minY) {
+    return cropped;
+  }
+
+  return Buffer.from(
+    await sharp(cropped)
+      .extract({
+        left: minX,
+        top: minY,
+        width: Math.max(maxX - minX + 1, 1),
+        height: Math.max(maxY - minY + 1, 1),
+      })
+      .ensureAlpha()
+      .png()
+      .toBuffer(),
+  );
+}
+
 async function classifyProductImage(imageUrl: string) {
   const response = await analyzeImage(
     imageUrl,
@@ -216,6 +367,29 @@ async function classifyProductImage(imageUrl: string) {
     CLASSIFICATION_USER_PROMPT,
   );
   return parseClassification(response);
+}
+
+function buildMainSubjectPrompt(category: string) {
+  return `
+The image is a furniture product cutout with transparent background.
+Find the single primary ${category.replaceAll("_", " ")} that should be reconstructed into 3D.
+Ignore floor lamps, side decor, duplicate pieces, staging props, throw pillows, and any accessory that is not part of the main furniture body.
+
+Respond in JSON: {
+  "bbox": { "x": 0, "y": 0, "w": 1, "h": 1 } | null,
+  "confidence": 0,
+  "reason": "short explanation"
+}
+`.trim();
+}
+
+async function detectMainSubject(imageUrl: string, category: string) {
+  const response = await analyzeImage(
+    imageUrl,
+    MAIN_SUBJECT_SYSTEM_PROMPT,
+    buildMainSubjectPrompt(category),
+  );
+  return parsePrimarySubjectDetection(response);
 }
 
 async function runExtractionModel(
@@ -255,7 +429,13 @@ async function runExtractionModel(
   throw new Error(`All extraction models failed: ${errors.join(" | ")}`);
 }
 
-async function validateExtraction(buffer: Buffer) {
+async function validateExtraction(
+  buffer: Buffer,
+  thresholds: {
+    minCoverage?: number;
+    maxCoverage?: number;
+  } = {},
+) {
   const { data, info } = await sharp(buffer)
     .ensureAlpha()
     .raw()
@@ -268,13 +448,16 @@ async function validateExtraction(buffer: Buffer) {
 
   let opaquePixels = 0;
   for (let index = 3; index < data.length; index += 4) {
-    if (data[index] > 16) {
+    if ((data[index] ?? 0) > 16) {
       opaquePixels += 1;
     }
   }
 
   const coverage = opaquePixels / totalPixels;
-  return coverage >= 0.1 && coverage <= 0.9;
+  return (
+    coverage >= (thresholds.minCoverage ?? 0.1)
+    && coverage <= (thresholds.maxCoverage ?? 0.9)
+  );
 }
 
 function getTargetModels(classification: ProductImageClassification) {
@@ -285,9 +468,36 @@ function getTargetModels(classification: ProductImageClassification) {
   return BACKGROUND_REMOVAL_MODELS;
 }
 
+async function compareExistingExtractedHash(
+  existingExtractedImageUrl: string | null | undefined,
+  nextHash: string,
+) {
+  if (!existingExtractedImageUrl) {
+    return false;
+  }
+
+  try {
+    const existing = await downloadBufferFromUrl(existingExtractedImageUrl);
+    const normalized = Buffer.from(
+      await sharp(existing.buffer)
+        .ensureAlpha()
+        .png()
+        .toBuffer(),
+    );
+    return computeBufferHash(normalized) !== nextHash;
+  } catch (error) {
+    console.warn("[productImagePreprocessor] failed to compare extracted image hash", {
+      existingExtractedImageUrl,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return true;
+  }
+}
+
 export async function preprocessProductImage(
   imageUrl: string,
   planId: string,
+  options: PreprocessProductImageOptions = {},
 ): Promise<PreprocessResult> {
   const startedAt = Date.now();
   let classification: ProductImageClassification = "other";
@@ -335,14 +545,14 @@ export async function preprocessProductImage(
       detected.description,
     );
 
-    const normalizedBuffer = Buffer.from(
+    const rawExtractedBuffer = Buffer.from(
       await sharp(extracted.buffer)
-      .ensureAlpha()
-      .png()
-      .toBuffer(),
+        .ensureAlpha()
+        .png()
+        .toBuffer(),
     );
 
-    const passesQualityCheck = await validateExtraction(normalizedBuffer);
+    const passesQualityCheck = await validateExtraction(rawExtractedBuffer);
     if (!passesQualityCheck) {
       return {
         success: false,
@@ -350,11 +560,66 @@ export async function preprocessProductImage(
         classification,
         needsManualCrop: true,
         processingTimeMs: Date.now() - startedAt,
+        fallbackReason: null,
+        mainSubjectBbox: null,
+        extractedImageHash: null,
+        cropApplied: false,
+        invalidatesModel3dCache: false,
       };
     }
 
+    const rawExtractedUrl = await uploadToR2(
+      rawExtractedBuffer,
+      `product-preprocess/${planId}/extracted-raw-${Date.now()}.png`,
+      "image/png",
+    );
+
+    let finalBuffer = rawExtractedBuffer;
+    let fallbackReason: string | null = null;
+    let mainSubjectBbox: NormalizedBoundingBox | null = null;
+    let cropApplied = false;
+
+    if (options.category) {
+      try {
+        const detection = await detectMainSubject(rawExtractedUrl, options.category);
+        if (detection.bbox && detection.confidence >= 0.45) {
+          const candidateBuffer = await cropBufferToNormalizedBbox(
+            rawExtractedBuffer,
+            detection.bbox,
+          );
+
+          if (await validateExtraction(candidateBuffer, { maxCoverage: 1 })) {
+            finalBuffer = candidateBuffer;
+            cropApplied = true;
+            mainSubjectBbox = {
+              ...detection.bbox,
+              confidence: detection.confidence,
+            };
+          } else {
+            fallbackReason = "main_subject_crop_invalid";
+          }
+        } else {
+          fallbackReason = "main_subject_crop_skipped";
+        }
+      } catch (error) {
+        console.warn("[productImagePreprocessor] main subject crop skipped", {
+          planId,
+          imageUrl,
+          category: options.category,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        fallbackReason = "main_subject_crop_skipped";
+      }
+    }
+
+    const extractedImageHash = computeBufferHash(finalBuffer);
+    const invalidatesModel3dCache = await compareExistingExtractedHash(
+      options.existingExtractedImageUrl,
+      extractedImageHash,
+    );
+
     const extractedImageUrl = await uploadToR2(
-      normalizedBuffer,
+      finalBuffer,
       `product-preprocess/${planId}/extracted-${Date.now()}.png`,
       "image/png",
     );
@@ -365,11 +630,17 @@ export async function preprocessProductImage(
       classification,
       needsManualCrop: false,
       processingTimeMs: Date.now() - startedAt,
+      fallbackReason,
+      mainSubjectBbox,
+      extractedImageHash,
+      cropApplied,
+      invalidatesModel3dCache,
     };
   } catch (error) {
     console.error("[productImagePreprocessor] failed", {
       imageUrl,
       planId,
+      category: options.category ?? null,
       classification,
       error: error instanceof Error ? error.message : String(error),
       stack: error instanceof Error ? error.stack : undefined,
@@ -380,6 +651,11 @@ export async function preprocessProductImage(
       classification,
       needsManualCrop: false,
       processingTimeMs: Date.now() - startedAt,
+      fallbackReason: null,
+      mainSubjectBbox: null,
+      extractedImageHash: null,
+      cropApplied: false,
+      invalidatesModel3dCache: false,
     };
   }
 }
