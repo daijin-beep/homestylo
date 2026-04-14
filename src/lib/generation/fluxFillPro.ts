@@ -11,6 +11,7 @@ export interface FluxFillProOptions {
   prompt: string;
   guidance?: number;
   steps?: number;
+  seed?: number;
   planId: string;
   timeout?: number;
 }
@@ -35,6 +36,7 @@ const FLUX_FILL_MODELS: FluxModelConfig[] = [
       prompt: options.prompt,
       guidance: options.guidance ?? 3.5,
       steps: options.steps ?? 50,
+      seed: options.seed,
       safety_tolerance: 4,
       prompt_upsampling: false,
       output_format: "png",
@@ -48,6 +50,7 @@ const FLUX_FILL_MODELS: FluxModelConfig[] = [
       prompt: options.prompt,
       guidance: options.guidance ?? 3.5,
       steps: options.steps ?? 50,
+      seed: options.seed,
       safety_tolerance: 4,
       prompt_upsampling: false,
       output_format: "png",

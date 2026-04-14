@@ -114,11 +114,18 @@ export default function GeneratePageClient({ planId }: GeneratePageClientProps) 
           throw new Error(renderSpecPayload.error ?? "Render spec is not ready.");
         }
 
-        const { rgbaFile, maskFile } = await renderRouteGArtifacts(renderSpecPayload.renderSpec);
+        const {
+          rgbaFile,
+          maskFile,
+          orientationCheck,
+        } = await renderRouteGArtifacts(renderSpecPayload.renderSpec);
         const artifactForm = new FormData();
         artifactForm.set("effect_image_id", nextEffectImageId);
         artifactForm.set("rgba", rgbaFile);
         artifactForm.set("mask", maskFile);
+        if (orientationCheck) {
+          artifactForm.set("orientation_check", JSON.stringify(orientationCheck));
+        }
 
         const uploadResponse = await fetch("/api/generate/render-artifacts", {
           method: "POST",

@@ -1,11 +1,12 @@
 import "server-only";
 
 import sharp from "sharp";
+import { analyzeImages } from "@/lib/api/claude";
 import { uploadToR2 } from "@/lib/api/r2";
 import { generateWithFluxFillPro } from "@/lib/generation/fluxFillPro";
 import { buildInpaintPrompt, describeProductImage } from "@/lib/generation/promptBuilder";
 import {
-  buildRefinementRingMask,
+  buildRefinementMask,
   compositeFurnitureOntoRoom,
   normalizePngBuffer,
 } from "@/lib/generation/routeGArtifacts";
@@ -30,6 +31,7 @@ import {
 import { createServiceRoleClient } from "@/lib/supabase/admin";
 import type {
   CameraCalibrationData,
+  EffectValidation,
   EffectArtifactUrls,
   ExistingFurniture,
   FurnitureBBox3D,
@@ -91,6 +93,37 @@ interface EffectImageRow {
   generation_params: EffectGenerationParams | null;
 }
 
+interface EffectValidationResponse {
+  furniture_visible: boolean;
+  position_natural: boolean;
+  has_major_artifacts: boolean;
+  issues: string[];
+  confidence: number | null;
+}
+
+const EFFECT_VALIDATION_SYSTEM_PROMPT =
+  "You are a lenient quality checker for AI furniture visualization. Return only valid JSON.";
+const ROUTE_G_REFINEMENT_DILATION_PX = 15;
+
+function clamp(value: number, min: number, max: number) {
+  return Math.min(Math.max(value, min), max);
+}
+
+function extractJson(raw: string) {
+  const fenced = raw.match(/```json\s*([\s\S]*?)\s*```/i);
+  if (fenced?.[1]) {
+    return fenced[1].trim();
+  }
+
+  const firstBrace = raw.indexOf("{");
+  const lastBrace = raw.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return raw.slice(firstBrace, lastBrace + 1).trim();
+  }
+
+  return raw.trim();
+}
+
 function resolveItemName(item: PlanItemRow) {
   return item.custom_name ?? item.products?.name ?? item.category.replaceAll("_", " ");
 }
@@ -130,6 +163,74 @@ function buildRoomDescription(room: RoomRow) {
   ]
     .filter(Boolean)
     .join(", ");
+}
+
+function buildEffectValidationPrompt(
+  furnitureDescription: string,
+  expectedPosition: { centerX: number; centerY: number },
+) {
+  return `
+You are a quality checker for an AI furniture visualization system.
+
+IMAGE 1 is the generated effect image (room with AI-placed furniture).
+IMAGE 2 is the original room photo (without furniture).
+
+The system attempted to place ${furnitureDescription} near normalized position x=${expectedPosition.centerX.toFixed(2)}, y=${expectedPosition.centerY.toFixed(2)}.
+
+Evaluate the effect image and answer in JSON only:
+{
+  "furniture_visible": true,
+  "position_natural": true,
+  "has_major_artifacts": false,
+  "issues": ["list of specific problems if any"],
+  "confidence": 0.0
+}
+
+Evaluation criteria:
+- "furniture_visible": Is the described furniture item clearly visible in the image?
+- "position_natural": Does the furniture look like it is sitting on the floor in a physically plausible location?
+- "has_major_artifacts": Are there obvious visual glitches like duplicated furniture, severe seams, broken geometry, or ghosting?
+- Be lenient. Only flag clear failures that a normal person would immediately notice.
+`.trim();
+}
+
+function parseEffectValidationResponse(raw: string): EffectValidationResponse {
+  try {
+    const parsed = JSON.parse(extractJson(raw)) as Record<string, unknown>;
+    return {
+      furniture_visible: parsed.furniture_visible === true,
+      position_natural: parsed.position_natural === true,
+      has_major_artifacts: parsed.has_major_artifacts === true,
+      issues: Array.isArray(parsed.issues)
+        ? parsed.issues
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim())
+          .filter(Boolean)
+        : [],
+      confidence:
+        typeof parsed.confidence === "number"
+          ? clamp(parsed.confidence, 0, 1)
+          : null,
+    };
+  } catch {
+    return {
+      furniture_visible: false,
+      position_natural: false,
+      has_major_artifacts: false,
+      issues: [],
+      confidence: null,
+    };
+  }
+}
+
+function scoreEffectValidation(result: EffectValidation) {
+  return (
+    (result.furniturePresent ? 1 : 0)
+    + (result.positionPlausible ? 1 : 0)
+    + (result.noMajorArtifacts ? 1 : 0)
+    + (result.confidence ?? 0)
+    + (result.overallPass ? 2 : 0)
+  );
 }
 
 async function getImageSize(imageUrl: string) {
@@ -172,6 +273,96 @@ async function readDepthMapBuffer(depthMapUrl: string) {
     width: info.width,
     height: info.height,
   };
+}
+
+async function computeExpectedPlacement(maskBuffer: Buffer) {
+  const { data, info } = await sharp(maskBuffer)
+    .greyscale()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  let minX = info.width;
+  let minY = info.height;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < info.height; y += 1) {
+    for (let x = 0; x < info.width; x += 1) {
+      const value = data[y * info.width + x] ?? 0;
+      if (value <= 128) {
+        continue;
+      }
+
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x);
+      maxY = Math.max(maxY, y);
+    }
+  }
+
+  if (maxX < minX || maxY < minY) {
+    return {
+      centerX: 0.5,
+      centerY: 0.7,
+    };
+  }
+
+  return {
+    centerX: ((minX + maxX) / 2) / Math.max(info.width, 1),
+    centerY: ((minY + maxY) / 2) / Math.max(info.height, 1),
+  };
+}
+
+async function validateEffectImage(input: {
+  effectImageUrl: string;
+  roomImageUrl: string;
+  furnitureDescription: string;
+  expectedPosition: {
+    centerX: number;
+    centerY: number;
+  };
+}) {
+  const result: EffectValidation = {
+    furniturePresent: false,
+    positionPlausible: false,
+    noMajorArtifacts: false,
+    overallPass: false,
+    retried: false,
+    issues: [],
+    confidence: null,
+  };
+
+  try {
+    const response = await analyzeImages(
+      [input.effectImageUrl, input.roomImageUrl],
+      EFFECT_VALIDATION_SYSTEM_PROMPT,
+      buildEffectValidationPrompt(input.furnitureDescription, input.expectedPosition),
+    );
+    const parsed = parseEffectValidationResponse(response);
+    result.furniturePresent = parsed.furniture_visible;
+    result.positionPlausible = parsed.position_natural;
+    result.noMajorArtifacts = !parsed.has_major_artifacts;
+    result.issues = parsed.issues;
+    result.confidence = parsed.confidence;
+    result.overallPass =
+      result.furniturePresent && result.positionPlausible && result.noMajorArtifacts;
+
+    return {
+      passed: result.overallPass,
+      issues: result.issues ?? [],
+      validationResult: result,
+    };
+  } catch (error) {
+    console.warn("[RouteG] Effect validation skipped: Claude Vision unavailable", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    result.overallPass = true;
+    result.issues = ["validation_skipped"];
+    return {
+      passed: true,
+      issues: result.issues,
+      validationResult: result,
+    };
+  }
 }
 
 async function loadRouteGContext(planId: string) {
@@ -392,6 +583,7 @@ export async function runRouteGPipeline(effectImageId: string, planId: string): 
       category: item.category,
       existingExtractedImageUrl: item.extracted_image_url,
     });
+    console.log("[RouteG] Prepare validation:", JSON.stringify(preprocessResult.prepareValidation));
     const extractedImageUrl = preprocessResult.extractedImageUrl ?? item.extracted_image_url;
     if (!extractedImageUrl) {
       throw new Error(`${itemName} failed during product preprocessing.`);
@@ -544,6 +736,7 @@ export async function runRouteGPipeline(effectImageId: string, planId: string): 
         productDescription: productDescription,
         preprocess_fallback_reason: preprocessResult.fallbackReason,
         main_subject_bbox: preprocessResult.mainSubjectBbox,
+        prepareValidation: preprocessResult.prepareValidation,
         processingTimeMs: Date.now() - startedAt,
       },
     });
@@ -636,7 +829,13 @@ export async function finalizeRouteGArtifacts(effectImageId: string): Promise<vo
       },
     });
 
-    const refinementMaskBuffer = await buildRefinementRingMask(furnitureMaskBuffer);
+    const refinementMask = await buildRefinementMask(furnitureMaskBuffer, {
+      refinementDilationPx: ROUTE_G_REFINEMENT_DILATION_PX,
+    });
+    console.log(
+      `[RouteG] Mask dilation: tight=${(refinementMask.stats.tightCoverageRatio * 100).toFixed(1)}%, dilated=${(refinementMask.stats.dilatedCoverageRatio * 100).toFixed(1)}% (+${(refinementMask.stats.coverageDeltaRatio * 100).toFixed(1)}%), dilationPx=${refinementMask.stats.refinementDilationPx}`,
+    );
+    const refinementMaskBuffer = refinementMask.maskBuffer;
     const refinementMaskUrl = await uploadToR2(
       refinementMaskBuffer,
       `route-g/${plan.id}/refine-mask-${Date.now()}.png`,
@@ -646,10 +845,91 @@ export async function finalizeRouteGArtifacts(effectImageId: string): Promise<vo
     const roomDescription = buildRoomDescription(room);
     const lightingDirection = room.spatial_analysis?.lighting_direction ?? "soft interior lighting";
     const refinementPrompt = buildInpaintPrompt(roomDescription, lightingDirection);
+    const expectedPosition = await computeExpectedPlacement(furnitureMaskBuffer);
+    const furnitureDescription =
+      generationParams.productDescription
+      ?? "the intended furniture item";
 
     let finalImageUrl: string;
     let refinementModel: string;
     let fallbackReason: string | null = null;
+    let effectValidation: EffectValidation = {
+      furniturePresent: false,
+      positionPlausible: false,
+      noMajorArtifacts: false,
+      overallPass: true,
+      retried: false,
+      issues: ["validation_skipped"],
+      confidence: null,
+    };
+
+    const runValidatedFluxAttempt = async () => {
+      const initialSeed = Math.floor(Math.random() * 1_000_000_000);
+      const firstAttempt = await generateWithFluxFillPro({
+        imageUrl: compositeUrl,
+        maskUrl: refinementMaskUrl,
+        prompt: refinementPrompt,
+        planId: plan.id,
+        seed: initialSeed,
+      });
+      const firstValidation = await validateEffectImage({
+        effectImageUrl: firstAttempt.imageUrl,
+        roomImageUrl: baseRoomUrl,
+        furnitureDescription,
+        expectedPosition,
+      });
+
+      let chosenAttempt = firstAttempt;
+      let chosenValidation = firstValidation;
+      let retried = false;
+
+      if (!firstValidation.passed) {
+        retried = true;
+        console.log(
+          `[RouteG] Effect validation failed: ${(firstValidation.issues ?? []).join(", ") || "unknown issues"}. Retrying with new seed.`,
+        );
+
+        const retryAttempt = await generateWithFluxFillPro({
+          imageUrl: compositeUrl,
+          maskUrl: refinementMaskUrl,
+          prompt: refinementPrompt,
+          planId: plan.id,
+          seed: initialSeed + 1,
+        });
+        const retryValidation = await validateEffectImage({
+          effectImageUrl: retryAttempt.imageUrl,
+          roomImageUrl: baseRoomUrl,
+          furnitureDescription,
+          expectedPosition,
+        });
+
+        if (
+          retryValidation.passed
+          || scoreEffectValidation(retryValidation.validationResult)
+            >= scoreEffectValidation(firstValidation.validationResult)
+        ) {
+          chosenAttempt = retryAttempt;
+          chosenValidation = retryValidation;
+        }
+
+        if (!retryValidation.passed) {
+          console.warn("[RouteG] Effect validation failed on retry. Proceeding with best attempt.");
+        }
+      }
+
+      const normalizedValidation: EffectValidation = {
+        ...chosenValidation.validationResult,
+        retried,
+        issues: chosenValidation.issues,
+      };
+      console.log("[RouteG] Effect validation:", JSON.stringify(normalizedValidation));
+
+      return {
+        imageUrl: chosenAttempt.imageUrl,
+        model: chosenAttempt.model,
+        validation: normalizedValidation,
+      };
+    };
 
     if (isLibcomConfigured()) {
       try {
@@ -663,27 +943,31 @@ export async function finalizeRouteGArtifacts(effectImageId: string): Promise<vo
         });
         finalImageUrl = result.imageUrl;
         refinementModel = "libcom";
+        const validation = await validateEffectImage({
+          effectImageUrl: finalImageUrl,
+          roomImageUrl: baseRoomUrl,
+          furnitureDescription,
+          expectedPosition,
+        });
+        effectValidation = {
+          ...validation.validationResult,
+          retried: false,
+          issues: validation.issues,
+        };
+        console.log("[RouteG] Effect validation:", JSON.stringify(effectValidation));
       } catch (error) {
         fallbackReason =
           error instanceof Error ? error.message : "libcom refinement failed unexpectedly.";
-        const fallbackResult = await generateWithFluxFillPro({
-          imageUrl: compositeUrl,
-          maskUrl: refinementMaskUrl,
-          prompt: refinementPrompt,
-          planId: plan.id,
-        });
+        const fallbackResult = await runValidatedFluxAttempt();
         finalImageUrl = fallbackResult.imageUrl;
         refinementModel = fallbackResult.model;
+        effectValidation = fallbackResult.validation;
       }
     } else {
-      const fallbackResult = await generateWithFluxFillPro({
-        imageUrl: compositeUrl,
-        maskUrl: refinementMaskUrl,
-        prompt: refinementPrompt,
-        planId: plan.id,
-      });
+      const fallbackResult = await runValidatedFluxAttempt();
       finalImageUrl = fallbackResult.imageUrl;
       refinementModel = fallbackResult.model;
+      effectValidation = fallbackResult.validation;
     }
 
     await updateEffectProgress(effectImageId, {
@@ -698,6 +982,7 @@ export async function finalizeRouteGArtifacts(effectImageId: string): Promise<vo
       extraParams: {
         model: refinementModel,
         fallback_reason: fallbackReason,
+        effectValidation,
         artifact_urls: {
           refinementMaskUrl,
           refinedUrl: finalImageUrl,

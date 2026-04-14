@@ -2,6 +2,11 @@
 
 import type { RouteGRenderSpec } from "@/lib/types";
 
+function normalizeRotationYDeg(rotationYDeg: number) {
+  const normalized = rotationYDeg % 360;
+  return normalized < 0 ? normalized + 360 : normalized;
+}
+
 function canvasToBlob(canvas: HTMLCanvasElement) {
   return new Promise<Blob>((resolve, reject) => {
     canvas.toBlob((blob) => {
@@ -55,9 +60,61 @@ function createMaskCanvas(sourceCanvas: HTMLCanvasElement) {
   return maskCanvas;
 }
 
+function readCanvasImageData(
+  sourceCanvas: HTMLCanvasElement,
+  targetCanvas: HTMLCanvasElement,
+  targetContext: CanvasRenderingContext2D,
+) {
+  targetContext.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
+  targetContext.drawImage(sourceCanvas, 0, 0);
+  return targetContext.getImageData(0, 0, targetCanvas.width, targetCanvas.height);
+}
+
+function computePixelVariance(rgbaData: Uint8ClampedArray | Uint8Array) {
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let sumR2 = 0;
+  let sumG2 = 0;
+  let sumB2 = 0;
+  let count = 0;
+
+  for (let index = 0; index < rgbaData.length; index += 4) {
+    const alpha = rgbaData[index + 3] ?? 0;
+    if (alpha < 128) {
+      continue;
+    }
+
+    const red = rgbaData[index] ?? 0;
+    const green = rgbaData[index + 1] ?? 0;
+    const blue = rgbaData[index + 2] ?? 0;
+
+    sumR += red;
+    sumG += green;
+    sumB += blue;
+    sumR2 += red * red;
+    sumG2 += green * green;
+    sumB2 += blue * blue;
+    count += 1;
+  }
+
+  if (count === 0) {
+    return 0;
+  }
+
+  const varR = sumR2 / count - (sumR / count) ** 2;
+  const varG = sumG2 / count - (sumG / count) ** 2;
+  const varB = sumB2 / count - (sumB / count) ** 2;
+
+  return varR + varG + varB;
+}
+
 export async function renderRouteGArtifacts(renderSpec: RouteGRenderSpec) {
   const THREE = await import("three");
-  const { GLTFLoader } = await import("three/examples/jsm/loaders/GLTFLoader.js");
+  const [{ GLTFLoader }, { mergeVertices }] = await Promise.all([
+    import("three/examples/jsm/loaders/GLTFLoader.js"),
+    import("three/examples/jsm/utils/BufferGeometryUtils.js"),
+  ]);
 
   const canvas = document.createElement("canvas");
   canvas.width = renderSpec.roomImageWidth;
@@ -127,6 +184,23 @@ export async function renderRouteGArtifacts(renderSpec: RouteGRenderSpec) {
   model.updateMatrixWorld(true);
 
   model.traverse((node) => {
+    if (node instanceof THREE.Mesh && node.geometry?.getAttribute("position")) {
+      const smoothedGeometry = mergeVertices(node.geometry.clone());
+      smoothedGeometry.computeVertexNormals();
+      node.geometry.dispose();
+      node.geometry = smoothedGeometry;
+
+      const materials = Array.isArray(node.material) ? node.material : [node.material];
+      for (const material of materials) {
+        if (!material || !("flatShading" in material)) {
+          continue;
+        }
+
+        material.flatShading = false;
+        material.needsUpdate = true;
+      }
+    }
+
     node.frustumCulled = false;
   });
 
@@ -150,15 +224,48 @@ export async function renderRouteGArtifacts(renderSpec: RouteGRenderSpec) {
 
   const anchorGroup = new THREE.Group();
   anchorGroup.add(model);
-  anchorGroup.rotation.y = (renderSpec.item.rotationYDeg * Math.PI) / 180;
   anchorGroup.position.set(
     renderSpec.item.anchorPositionMm.x / 1000,
     -renderSpec.item.anchorPositionMm.y / 1000,
     -renderSpec.item.anchorPositionMm.z / 1000,
   );
   scene.add(anchorGroup);
-  anchorGroup.updateMatrixWorld(true);
+  const analysisCanvas = document.createElement("canvas");
+  analysisCanvas.width = canvas.width;
+  analysisCanvas.height = canvas.height;
+  const analysisContext = analysisCanvas.getContext("2d");
+  if (!analysisContext) {
+    throw new Error("Canvas 2D context is unavailable for orientation analysis.");
+  }
 
+  const baseRotationYDeg = normalizeRotationYDeg(renderSpec.item.rotationYDeg);
+  const flippedRotationYDeg = normalizeRotationYDeg(baseRotationYDeg + 180);
+
+  const renderWithRotation = (rotationYDeg: number) => {
+    anchorGroup.rotation.y = THREE.MathUtils.degToRad(rotationYDeg);
+    anchorGroup.updateMatrixWorld(true);
+    renderer.render(scene, camera);
+    const imageData = readCanvasImageData(canvas, analysisCanvas, analysisContext);
+
+    return {
+      rotationYDeg,
+      variance: computePixelVariance(imageData.data),
+    };
+  };
+
+  const baseCandidate = renderWithRotation(baseRotationYDeg);
+  const flippedCandidate = renderWithRotation(flippedRotationYDeg);
+  const chosenCandidate =
+    flippedCandidate.variance > baseCandidate.variance ? flippedCandidate : baseCandidate;
+
+  console.log(
+    `[RouteG] Orientation check: var@${baseCandidate.rotationYDeg}deg=${baseCandidate.variance.toFixed(1)}, `
+      + `var@${flippedCandidate.rotationYDeg}deg=${flippedCandidate.variance.toFixed(1)} `
+      + `-> using ${chosenCandidate.rotationYDeg}deg`,
+  );
+
+  anchorGroup.rotation.y = THREE.MathUtils.degToRad(chosenCandidate.rotationYDeg);
+  anchorGroup.updateMatrixWorld(true);
   renderer.render(scene, camera);
 
   const rgbaBlob = await canvasToBlob(canvas);
@@ -170,5 +277,12 @@ export async function renderRouteGArtifacts(renderSpec: RouteGRenderSpec) {
   return {
     rgbaFile: new File([rgbaBlob], "route-g-rgba.png", { type: "image/png" }),
     maskFile: new File([maskBlob], "route-g-mask.png", { type: "image/png" }),
+    orientationCheck: {
+      varianceAtBaseRotation: baseCandidate.variance,
+      varianceAtFlippedRotation: flippedCandidate.variance,
+      baseRotationYDeg: baseCandidate.rotationYDeg,
+      flippedRotationYDeg: flippedCandidate.rotationYDeg,
+      chosenRotationYDeg: chosenCandidate.rotationYDeg,
+    },
   };
 }

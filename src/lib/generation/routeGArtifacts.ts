@@ -2,6 +2,17 @@ import "server-only";
 
 import sharp from "sharp";
 
+export interface RouteGRefinementMaskConfig {
+  refinementDilationPx?: number;
+}
+
+export interface RouteGRefinementMaskStats {
+  tightCoverageRatio: number;
+  dilatedCoverageRatio: number;
+  coverageDeltaRatio: number;
+  refinementDilationPx: number;
+}
+
 export async function normalizePngBuffer(buffer: Buffer) {
   return Buffer.from(await sharp(buffer).png().toBuffer());
 }
@@ -50,42 +61,106 @@ export async function compositeFurnitureOntoRoom(
   );
 }
 
-export async function buildRefinementRingMask(
-  furnitureMaskBuffer: Buffer,
-  dilation = 18,
-  blur = 6,
+function countMaskCoverage(maskData: Uint8Array | Buffer, threshold = 128) {
+  let whitePixels = 0;
+
+  for (const value of maskData) {
+    if (value > threshold) {
+      whitePixels += 1;
+    }
+  }
+
+  return whitePixels / Math.max(maskData.length, 1);
+}
+
+async function morphBinaryMask(
+  maskData: Buffer,
+  info: { width: number; height: number },
+  operation: "expand" | "shrink",
+  size: number,
 ) {
+  const pipeline = sharp(maskData, {
+    raw: {
+      width: info.width,
+      height: info.height,
+      channels: 1,
+    },
+  });
+
+  const transformed = operation === "expand"
+    ? pipeline.erode(size)
+    : pipeline.dilate(size);
+
+  return Buffer.from(
+    await transformed
+      .extractChannel(0)
+      .raw()
+      .toBuffer(),
+  );
+}
+
+export async function buildRefinementMask(
+  furnitureMaskBuffer: Buffer,
+  config: RouteGRefinementMaskConfig = {},
+) {
+  const refinementDilationPx = Math.max(Math.round(config.refinementDilationPx ?? 0), 0);
   const { data, info } = await sharp(furnitureMaskBuffer)
     .greyscale()
-    .threshold(1)
+    .threshold(128)
     .raw()
     .toBuffer({ resolveWithObject: true });
 
-  const dilated = await sharp(furnitureMaskBuffer)
-    .greyscale()
-    .threshold(1)
-    .dilate(dilation)
-    .blur(blur)
-    .raw()
-    .toBuffer();
+  const tightMaskData = Buffer.from(data);
+  let dilatedMaskData = tightMaskData;
+  let finalMaskData = tightMaskData;
 
-  const ring = new Uint8Array(info.width * info.height);
-  for (let index = 0; index < ring.length; index += 1) {
-    const outer = dilated[index] ?? 0;
-    const inner = data[index] ?? 0;
-    ring[index] = outer > 0 && inner === 0 ? 255 : 0;
+  if (refinementDilationPx > 0) {
+    dilatedMaskData = await morphBinaryMask(
+      tightMaskData,
+      info,
+      "expand",
+      refinementDilationPx,
+    );
+    const innerCoreMaskData = await morphBinaryMask(
+      tightMaskData,
+      info,
+      "shrink",
+      refinementDilationPx,
+    );
+    const boundaryBand = new Uint8Array(info.width * info.height);
+
+    for (let index = 0; index < boundaryBand.length; index += 1) {
+      const outer = dilatedMaskData[index] ?? 0;
+      const inner = innerCoreMaskData[index] ?? 0;
+      boundaryBand[index] = outer > 128 && inner <= 128 ? 255 : 0;
+    }
+
+    finalMaskData = Buffer.from(boundaryBand);
   }
 
-  return Buffer.from(
-    await sharp(ring, {
+  const maskBuffer = Buffer.from(
+    await sharp(finalMaskData, {
       raw: {
         width: info.width,
         height: info.height,
         channels: 1,
       },
     })
-      .blur(1.5)
+      .blur(Math.max(0.8, refinementDilationPx / 6))
       .png()
       .toBuffer(),
   );
+
+  const tightCoverageRatio = countMaskCoverage(tightMaskData);
+  const dilatedCoverageRatio = countMaskCoverage(dilatedMaskData);
+
+  return {
+    maskBuffer,
+    stats: {
+      tightCoverageRatio,
+      dilatedCoverageRatio,
+      coverageDeltaRatio: dilatedCoverageRatio - tightCoverageRatio,
+      refinementDilationPx,
+    } satisfies RouteGRefinementMaskStats,
+  };
 }

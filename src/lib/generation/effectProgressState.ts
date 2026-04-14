@@ -1,7 +1,10 @@
 import type {
+  EffectValidation,
   EffectArtifactUrls,
   EffectPipelineMode,
   NormalizedBoundingBox,
+  PrepareValidation,
+  RouteGOrientationCheck,
   RouteGRenderSpec,
 } from "@/lib/types";
 
@@ -34,6 +37,9 @@ export interface EffectGenerationParams {
   render_spec?: RouteGRenderSpec | null;
   artifact_urls?: EffectArtifactUrls | null;
   main_subject_bbox?: NormalizedBoundingBox | null;
+  orientationCheck?: RouteGOrientationCheck | null;
+  prepareValidation?: PrepareValidation | null;
+  effectValidation?: EffectValidation | null;
   progress?: {
     stage: EffectProgressStage;
     message?: string;

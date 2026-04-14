@@ -77,6 +77,16 @@ export async function POST(request: Request) {
     const rgbaFile = formData.get("rgba");
     const maskFile = formData.get("mask");
     const depthFile = formData.get("depth");
+    const orientationCheckRaw = String(formData.get("orientation_check") ?? "").trim();
+    let orientationCheck: EffectGenerationParams["orientationCheck"] = null;
+
+    if (orientationCheckRaw) {
+      try {
+        orientationCheck = JSON.parse(orientationCheckRaw) as EffectGenerationParams["orientationCheck"];
+      } catch {
+        orientationCheck = null;
+      }
+    }
 
     if (!(rgbaFile instanceof File) || !(maskFile instanceof File)) {
       return NextResponse.json(
@@ -104,6 +114,7 @@ export async function POST(request: Request) {
       extraParams: {
         client_render_required: false,
         roughPreviewUrl: rgbaUrl,
+        orientationCheck,
         artifact_urls: {
           furnitureRgbaUrl: rgbaUrl,
           furnitureMaskUrl: maskUrl,

@@ -6,7 +6,7 @@ import { analyzeImage } from "@/lib/api/claude";
 import { runPredictionWithRetry } from "@/lib/api/replicate";
 import { downloadModelOutput } from "@/lib/api/replicateUtils";
 import { uploadToR2 } from "@/lib/api/r2";
-import type { NormalizedBoundingBox } from "@/lib/types";
+import type { NormalizedBoundingBox, PrepareValidation } from "@/lib/types";
 
 type ProductImageClassification = "white_bg" | "scene" | "multi_angle" | "other";
 type ProductPosition = "left" | "center" | "right" | null;
@@ -25,10 +25,11 @@ interface ClassificationResponse {
   front_view_region: FrontViewRegion | null;
 }
 
-interface PrimarySubjectDetectionResponse {
-  bbox: NormalizedBoundingBox | null;
-  confidence: number;
-  reason: string;
+interface PrepareValidationResponse {
+  singleSubject: boolean;
+  primaryItem: string;
+  extraObjects: string[];
+  boundingBox: NormalizedBoundingBox | null;
 }
 
 interface ModelConfig {
@@ -52,6 +53,7 @@ export interface PreprocessResult {
   extractedImageHash: string | null;
   cropApplied: boolean;
   invalidatesModel3dCache: boolean;
+  prepareValidation: PrepareValidation;
 }
 
 const CLASSIFICATION_SYSTEM_PROMPT =
@@ -75,8 +77,8 @@ Respond in JSON: {
 }
 `.trim();
 
-const MAIN_SUBJECT_SYSTEM_PROMPT =
-  "You identify the primary furniture subject in a product cutout image. Return only valid JSON.";
+const PREPARE_VALIDATION_SYSTEM_PROMPT =
+  "You validate furniture product images before 3D reconstruction. Return only valid JSON.";
 
 const BACKGROUND_REMOVAL_MODELS: ModelConfig[] = [
   {
@@ -194,32 +196,39 @@ function parseClassification(raw: string): ClassificationResponse {
   }
 }
 
-export function parsePrimarySubjectDetection(raw: string): PrimarySubjectDetectionResponse {
+function parsePrepareValidation(raw: string): PrepareValidationResponse {
   try {
     const parsed = JSON.parse(extractJson(raw)) as Record<string, unknown>;
-    const rawBbox =
-      normalizeBbox((parsed.bbox as Partial<NormalizedBoundingBox> | undefined) ?? null)
-      ?? normalizeBbox(
-        (parsed.main_subject_bbox as Partial<NormalizedBoundingBox> | undefined) ?? null,
-      );
-    const confidence =
-      typeof parsed.confidence === "number" ? clamp(parsed.confidence, 0, 1) : 0;
-
-    return {
-      bbox: rawBbox
+    const rawBoundingBox = parsed.bounding_box as Record<string, unknown> | undefined;
+    const normalizedBoundingBox = normalizeBbox(
+      rawBoundingBox
         ? {
-            ...rawBbox,
-            confidence,
+            x: typeof rawBoundingBox.x === "number" ? rawBoundingBox.x : undefined,
+            y: typeof rawBoundingBox.y === "number" ? rawBoundingBox.y : undefined,
+            w: typeof rawBoundingBox.width === "number" ? rawBoundingBox.width : undefined,
+            h: typeof rawBoundingBox.height === "number" ? rawBoundingBox.height : undefined,
           }
         : null,
-      confidence,
-      reason: typeof parsed.reason === "string" ? parsed.reason.trim() : "",
+    );
+
+    return {
+      singleSubject: parsed.single_subject === true,
+      primaryItem:
+        typeof parsed.primary_item === "string" ? parsed.primary_item.trim() : "",
+      extraObjects: Array.isArray(parsed.extra_objects)
+        ? parsed.extra_objects
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim())
+          .filter(Boolean)
+        : [],
+      boundingBox: normalizedBoundingBox,
     };
   } catch {
     return {
-      bbox: null,
-      confidence: 0,
-      reason: "",
+      singleSubject: false,
+      primaryItem: "",
+      extraObjects: [],
+      boundingBox: null,
     };
   }
 }
@@ -369,27 +378,187 @@ async function classifyProductImage(imageUrl: string) {
   return parseClassification(response);
 }
 
-function buildMainSubjectPrompt(category: string) {
+function buildPrepareValidationPrompt(category?: string | null) {
   return `
-The image is a furniture product cutout with transparent background.
-Find the single primary ${category.replaceAll("_", " ")} that should be reconstructed into 3D.
-Ignore floor lamps, side decor, duplicate pieces, staging props, throw pillows, and any accessory that is not part of the main furniture body.
+Analyze this product image. Answer in JSON only, no other text.
 
-Respond in JSON: {
-  "bbox": { "x": 0, "y": 0, "w": 1, "h": 1 } | null,
-  "confidence": 0,
-  "reason": "short explanation"
+{
+  "single_subject": true,
+  "primary_item": "brief description of the main furniture item",
+  "extra_objects": ["list of other objects if any"],
+  "bounding_box": {
+    "x": 0,
+    "y": 0,
+    "width": 1,
+    "height": 1
+  }
 }
+
+Rules:
+- "single_subject" is true ONLY if there is exactly one piece of furniture and no other distinct objects.
+- Focus on the primary ${category?.replaceAll("_", " ") ?? "furniture"} item.
+- The bounding_box should tightly enclose the primary furniture item with about 5% padding on each side.
+- Normalize all coordinates to 0-1 range relative to image dimensions.
 `.trim();
 }
 
-async function detectMainSubject(imageUrl: string, category: string) {
-  const response = await analyzeImage(
-    imageUrl,
-    MAIN_SUBJECT_SYSTEM_PROMPT,
-    buildMainSubjectPrompt(category),
+async function analyzePeriphery(buffer: Buffer) {
+  const { data, info } = await sharp(buffer)
+    .ensureAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const xBand = Math.max(Math.round(info.width * 0.15), 1);
+  const yBand = Math.max(Math.round(info.height * 0.15), 1);
+  let contentPixels = 0;
+
+  for (let y = 0; y < info.height; y += 1) {
+    for (let x = 0; x < info.width; x += 1) {
+      const isPeripheral =
+        x < xBand
+        || x >= info.width - xBand
+        || y < yBand
+        || y >= info.height - yBand;
+      if (!isPeripheral) {
+        continue;
+      }
+
+      const alpha = data[(y * info.width + x) * 4 + 3] ?? 0;
+      if (alpha > 16) {
+        contentPixels += 1;
+      }
+    }
+  }
+
+  return {
+    width: info.width,
+    height: info.height,
+    peripheryContentRatio: contentPixels / Math.max(info.width * info.height, 1),
+  };
+}
+
+async function peripheryCropFallback(buffer: Buffer) {
+  const stats = await analyzePeriphery(buffer);
+  if (stats.peripheryContentRatio <= 0.1) {
+    return {
+      buffer,
+      cropApplied: false,
+    };
+  }
+
+  const cropX = Math.round(stats.width * 0.15);
+  const cropY = Math.round(stats.height * 0.15);
+  const cropWidth = Math.max(Math.round(stats.width * 0.7), 1);
+  const cropHeight = Math.max(Math.round(stats.height * 0.7), 1);
+  const cropped = Buffer.from(
+    await sharp(buffer)
+      .extract({
+        left: clamp(cropX, 0, Math.max(stats.width - 1, 0)),
+        top: clamp(cropY, 0, Math.max(stats.height - 1, 0)),
+        width: clamp(cropWidth, 1, stats.width - clamp(cropX, 0, Math.max(stats.width - 1, 0))),
+        height: clamp(cropHeight, 1, stats.height - clamp(cropY, 0, Math.max(stats.height - 1, 0))),
+      })
+      .ensureAlpha()
+      .png()
+      .toBuffer(),
   );
-  return parsePrimarySubjectDetection(response);
+
+  return {
+    buffer: cropped,
+    cropApplied: true,
+  };
+}
+
+async function validateAndCropProductImage(
+  extractedBuffer: Buffer,
+  extractedImageUrl: string,
+  category?: string | null,
+) {
+  const validationResult: PrepareValidation = {
+    singleSubject: false,
+    cropApplied: false,
+    fallbackUsed: false,
+    claudeVisionAvailable: true,
+  };
+
+  try {
+    const response = await analyzeImage(
+      extractedImageUrl,
+      PREPARE_VALIDATION_SYSTEM_PROMPT,
+      buildPrepareValidationPrompt(category),
+    );
+    const parsed = parsePrepareValidation(response);
+
+    if (parsed.singleSubject) {
+      validationResult.singleSubject = true;
+      return {
+        croppedBuffer: extractedBuffer,
+        validationResult,
+        boundingBox: parsed.boundingBox,
+        fallbackReason: null,
+      };
+    }
+
+    if (parsed.boundingBox) {
+      const croppedBuffer = await cropBufferToNormalizedBbox(extractedBuffer, parsed.boundingBox);
+      if (await validateExtraction(croppedBuffer, { maxCoverage: 1 })) {
+        validationResult.cropApplied = true;
+        if (!parsed.singleSubject && parsed.extraObjects.length > 0) {
+          const refinedFallback = await peripheryCropFallback(croppedBuffer);
+          if (
+            refinedFallback.cropApplied
+            && await validateExtraction(refinedFallback.buffer, { maxCoverage: 1 })
+          ) {
+            validationResult.fallbackUsed = true;
+            return {
+              croppedBuffer: refinedFallback.buffer,
+              validationResult,
+              boundingBox: {
+                ...parsed.boundingBox,
+                confidence: parsed.boundingBox.confidence ?? 0.8,
+              },
+              fallbackReason: "prepare_validation_fallback_used",
+            };
+          }
+        }
+
+        return {
+          croppedBuffer,
+          validationResult,
+          boundingBox: {
+            ...parsed.boundingBox,
+            confidence: parsed.boundingBox.confidence ?? 0.8,
+          },
+          fallbackReason: null,
+        };
+      }
+    }
+
+    validationResult.fallbackUsed = true;
+    const fallback = await peripheryCropFallback(extractedBuffer);
+    validationResult.cropApplied = fallback.cropApplied;
+    return {
+      croppedBuffer: fallback.buffer,
+      validationResult,
+      boundingBox: parsed.boundingBox,
+      fallbackReason: "prepare_validation_fallback_used",
+    };
+  } catch (error) {
+    console.warn("[productImagePreprocessor] prepare validation fallback", {
+      imageUrl: extractedImageUrl,
+      category: category ?? null,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    validationResult.claudeVisionAvailable = false;
+    validationResult.fallbackUsed = true;
+    const fallback = await peripheryCropFallback(extractedBuffer);
+    validationResult.cropApplied = fallback.cropApplied;
+    return {
+      croppedBuffer: fallback.buffer,
+      validationResult,
+      boundingBox: null,
+      fallbackReason: "prepare_validation_fallback_used",
+    };
+  }
 }
 
 async function runExtractionModel(
@@ -501,6 +670,12 @@ export async function preprocessProductImage(
 ): Promise<PreprocessResult> {
   const startedAt = Date.now();
   let classification: ProductImageClassification = "other";
+  const defaultPrepareValidation: PrepareValidation = {
+    singleSubject: false,
+    cropApplied: false,
+    fallbackUsed: false,
+    claudeVisionAvailable: true,
+  };
 
   try {
     const downloadedSource = await downloadBufferFromUrl(imageUrl);
@@ -516,7 +691,19 @@ export async function preprocessProductImage(
       "image/png",
     );
 
-    const detected = await classifyProductImage(normalizedSourceUrl);
+    const detected = await classifyProductImage(normalizedSourceUrl).catch((error) => {
+      console.warn("[productImagePreprocessor] classification skipped", {
+        planId,
+        imageUrl,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return {
+        type: "other" as const,
+        description: "",
+        product_position: null,
+        front_view_region: null,
+      };
+    });
     classification = detected.type;
 
     let sourceBuffer: Uint8Array = new Uint8Array(normalizedSourceBuffer);
@@ -565,6 +752,7 @@ export async function preprocessProductImage(
         extractedImageHash: null,
         cropApplied: false,
         invalidatesModel3dCache: false,
+        prepareValidation: defaultPrepareValidation,
       };
     }
 
@@ -574,43 +762,16 @@ export async function preprocessProductImage(
       "image/png",
     );
 
-    let finalBuffer = rawExtractedBuffer;
-    let fallbackReason: string | null = null;
-    let mainSubjectBbox: NormalizedBoundingBox | null = null;
-    let cropApplied = false;
-
-    if (options.category) {
-      try {
-        const detection = await detectMainSubject(rawExtractedUrl, options.category);
-        if (detection.bbox && detection.confidence >= 0.45) {
-          const candidateBuffer = await cropBufferToNormalizedBbox(
-            rawExtractedBuffer,
-            detection.bbox,
-          );
-
-          if (await validateExtraction(candidateBuffer, { maxCoverage: 1 })) {
-            finalBuffer = candidateBuffer;
-            cropApplied = true;
-            mainSubjectBbox = {
-              ...detection.bbox,
-              confidence: detection.confidence,
-            };
-          } else {
-            fallbackReason = "main_subject_crop_invalid";
-          }
-        } else {
-          fallbackReason = "main_subject_crop_skipped";
-        }
-      } catch (error) {
-        console.warn("[productImagePreprocessor] main subject crop skipped", {
-          planId,
-          imageUrl,
-          category: options.category,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        fallbackReason = "main_subject_crop_skipped";
-      }
-    }
+    const validated = await validateAndCropProductImage(
+      rawExtractedBuffer,
+      rawExtractedUrl,
+      options.category,
+    );
+    const finalBuffer = validated.croppedBuffer;
+    const fallbackReason = validated.fallbackReason;
+    const mainSubjectBbox = validated.boundingBox;
+    const cropApplied = validated.validationResult.cropApplied;
+    const prepareValidation = validated.validationResult;
 
     const extractedImageHash = computeBufferHash(finalBuffer);
     const invalidatesModel3dCache = await compareExistingExtractedHash(
@@ -635,6 +796,7 @@ export async function preprocessProductImage(
       extractedImageHash,
       cropApplied,
       invalidatesModel3dCache,
+      prepareValidation,
     };
   } catch (error) {
     console.error("[productImagePreprocessor] failed", {
@@ -656,6 +818,7 @@ export async function preprocessProductImage(
       extractedImageHash: null,
       cropApplied: false,
       invalidatesModel3dCache: false,
+      prepareValidation: defaultPrepareValidation,
     };
   }
 }

@@ -420,6 +420,31 @@ export interface NormalizedBoundingBox {
   confidence?: number;
 }
 
+export interface PrepareValidation {
+  singleSubject: boolean;
+  cropApplied: boolean;
+  fallbackUsed: boolean;
+  claudeVisionAvailable: boolean;
+}
+
+export interface EffectValidation {
+  furniturePresent: boolean;
+  positionPlausible: boolean;
+  noMajorArtifacts: boolean;
+  overallPass: boolean;
+  retried?: boolean;
+  issues?: string[];
+  confidence?: number | null;
+}
+
+export interface RouteGOrientationCheck {
+  varianceAtBaseRotation: number;
+  varianceAtFlippedRotation: number;
+  baseRotationYDeg: number;
+  flippedRotationYDeg: number;
+  chosenRotationYDeg: number;
+}
+
 export interface RouteGLightingSetup {
   ambientIntensity: number;
   hemisphereIntensity: number;

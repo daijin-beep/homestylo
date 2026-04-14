@@ -2,10 +2,20 @@ import "server-only";
 
 const ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages";
 
+interface ClaudeImageContent {
+  type: "image";
+  source: {
+    type: "url";
+    url: string;
+  };
+}
+
 interface ClaudeTextContent {
   type: "text";
   text: string;
 }
+
+type ClaudeMessageContent = ClaudeImageContent | ClaudeTextContent;
 
 interface ClaudeResponse {
   content?: ClaudeTextContent[];
@@ -24,11 +34,11 @@ function getAnthropicApiKey() {
   return key;
 }
 
-export async function analyzeImage(
-  imageUrl: string,
+async function runClaudeVisionRequest(
+  content: ClaudeMessageContent[],
   systemPrompt: string,
   userPrompt: string,
-): Promise<string> {
+) {
   const apiKey = getAnthropicApiKey();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30000);
@@ -49,13 +59,7 @@ export async function analyzeImage(
           {
             role: "user",
             content: [
-              {
-                type: "image",
-                source: {
-                  type: "url",
-                  url: imageUrl,
-                },
-              },
+              ...content,
               {
                 type: "text",
                 text: userPrompt,
@@ -74,8 +78,8 @@ export async function analyzeImage(
       throw new Error(payload.error?.message ?? "Claude Vision request failed.");
     }
 
-    const content = payload.content ?? [];
-    const combinedText = content
+    const responseContent = payload.content ?? [];
+    const combinedText = responseContent
       .filter((item) => item.type === "text")
       .map((item) => item.text)
       .join("\n")
@@ -94,4 +98,42 @@ export async function analyzeImage(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function analyzeImage(
+  imageUrl: string,
+  systemPrompt: string,
+  userPrompt: string,
+): Promise<string> {
+  return runClaudeVisionRequest(
+    [
+      {
+        type: "image",
+        source: {
+          type: "url",
+          url: imageUrl,
+        },
+      },
+    ],
+    systemPrompt,
+    userPrompt,
+  );
+}
+
+export async function analyzeImages(
+  imageUrls: string[],
+  systemPrompt: string,
+  userPrompt: string,
+): Promise<string> {
+  return runClaudeVisionRequest(
+    imageUrls.map((imageUrl) => ({
+      type: "image",
+      source: {
+        type: "url",
+        url: imageUrl,
+      },
+    })),
+    systemPrompt,
+    userPrompt,
+  );
 }

@@ -46,4 +46,42 @@ describe("effectProgress", () => {
     expect(merged.progress?.stage).toBe("compositing");
     expect(merged.progress?.message).toBe("compositing");
   });
+
+  test("stores validation payloads alongside existing params", () => {
+    const merged = mergeEffectGenerationParams(
+      {
+        pipeline_mode: "route_g",
+        prepareValidation: {
+          singleSubject: false,
+          cropApplied: true,
+          fallbackUsed: false,
+          claudeVisionAvailable: true,
+        },
+      },
+      {
+        extraParams: {
+          orientationCheck: {
+            varianceAtBaseRotation: 12,
+            varianceAtFlippedRotation: 18,
+            baseRotationYDeg: 180,
+            flippedRotationYDeg: 0,
+            chosenRotationYDeg: 0,
+          },
+          effectValidation: {
+            furniturePresent: true,
+            positionPlausible: true,
+            noMajorArtifacts: false,
+            overallPass: false,
+            retried: true,
+            issues: ["visible seam"],
+          },
+        },
+      },
+    );
+
+    expect(merged.prepareValidation?.cropApplied).toBe(true);
+    expect(merged.orientationCheck?.chosenRotationYDeg).toBe(0);
+    expect(merged.effectValidation?.retried).toBe(true);
+    expect(merged.effectValidation?.issues).toEqual(["visible seam"]);
+  });
 });

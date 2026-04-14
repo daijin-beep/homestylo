@@ -59,6 +59,32 @@ async function createProductBuffer() {
     .toBuffer();
 }
 
+async function createPeripheralAccessoryBuffer() {
+  const base = sharp({
+    create: {
+      width: 200,
+      height: 120,
+      channels: 4,
+      background: { r: 0, g: 0, b: 0, alpha: 0 },
+    },
+  });
+
+  return base
+    .composite([
+      {
+        input: Buffer.from(
+          `<svg width="200" height="120" xmlns="http://www.w3.org/2000/svg">
+            <rect x="34" y="36" width="96" height="52" rx="10" fill="#f4f4f4" />
+            <rect x="160" y="8" width="28" height="104" rx="4" fill="#d9d1c7" />
+            <circle cx="174" cy="12" r="20" fill="#ece4db" />
+          </svg>`,
+        ),
+      },
+    ])
+    .png()
+    .toBuffer();
+}
+
 describe("productImagePreprocessor", () => {
   const uploadedArtifacts: Array<{ key: string; buffer: Buffer }> = [];
   const originalFetch = global.fetch;
@@ -120,9 +146,10 @@ describe("productImagePreprocessor", () => {
       )
       .mockResolvedValueOnce(
         JSON.stringify({
-          bbox: { x: 0.08, y: 0.18, w: 0.58, h: 0.66 },
-          confidence: 0.91,
-          reason: "The sofa body is the main furniture subject.",
+          single_subject: false,
+          primary_item: "white sofa",
+          extra_objects: ["floor lamp"],
+          bounding_box: { x: 0.08, y: 0.18, width: 0.58, height: 0.66 },
         }),
       );
     runPredictionWithRetryMock.mockResolvedValue({ output: "ok" });
@@ -143,8 +170,14 @@ describe("productImagePreprocessor", () => {
     expect(result.success).toBe(true);
     expect(result.cropApplied).toBe(true);
     expect(result.invalidatesModel3dCache).toBe(true);
-    expect(result.mainSubjectBbox?.confidence).toBeGreaterThan(0.9);
-    expect(result.fallbackReason).toBeNull();
+    expect(result.mainSubjectBbox).not.toBeNull();
+    expect(result.fallbackReason).toBe("prepare_validation_fallback_used");
+    expect(result.prepareValidation).toEqual({
+      singleSubject: false,
+      cropApplied: true,
+      fallbackUsed: true,
+      claudeVisionAvailable: true,
+    });
 
     const finalUpload = uploadedArtifacts[uploadedArtifacts.length - 1];
     const finalMetadata = await sharp(finalUpload?.buffer).metadata();
@@ -154,9 +187,9 @@ describe("productImagePreprocessor", () => {
     expect(finalMetadata.height).toBeLessThan(100);
   });
 
-  test("keeps the raw extraction when main subject detection is low confidence", async () => {
-    const sourceBuffer = await createProductBuffer();
-    const extractedBuffer = await createProductBuffer();
+  test("falls back to periphery crop when Claude Vision is unavailable", async () => {
+    const sourceBuffer = await createPeripheralAccessoryBuffer();
+    const extractedBuffer = await createPeripheralAccessoryBuffer();
 
     global.fetch = vi.fn(async () => new Response(sourceBuffer, {
       status: 200,
@@ -171,14 +204,8 @@ describe("productImagePreprocessor", () => {
           product_position: "center",
           front_view_region: null,
         }),
-      )
-      .mockResolvedValueOnce(
-        JSON.stringify({
-          bbox: null,
-          confidence: 0.2,
-          reason: "The main subject is ambiguous.",
-        }),
       );
+    analyzeImageMock.mockRejectedValueOnce(new Error("Overloaded"));
     runPredictionWithRetryMock.mockResolvedValue({ output: "ok" });
     downloadModelOutputMock.mockResolvedValue({
       buffer: extractedBuffer,
@@ -194,14 +221,20 @@ describe("productImagePreprocessor", () => {
     );
 
     expect(result.success).toBe(true);
-    expect(result.cropApplied).toBe(false);
+    expect(result.cropApplied).toBe(true);
     expect(result.invalidatesModel3dCache).toBe(false);
-    expect(result.fallbackReason).toBe("main_subject_crop_skipped");
+    expect(result.fallbackReason).toBe("prepare_validation_fallback_used");
+    expect(result.prepareValidation).toEqual({
+      singleSubject: false,
+      cropApplied: true,
+      fallbackUsed: true,
+      claudeVisionAvailable: false,
+    });
 
     const finalUpload = uploadedArtifacts[uploadedArtifacts.length - 1];
     const finalMetadata = await sharp(finalUpload?.buffer).metadata();
 
-    expect(finalMetadata.width).toBe(200);
-    expect(finalMetadata.height).toBe(120);
+    expect(finalMetadata.width).toBe(140);
+    expect(finalMetadata.height).toBe(84);
   });
 });
